@@ -1,18 +1,13 @@
-use std::{
-	collections::BTreeMap,
-	iter::once,
-	net::IpAddr,
-	sync::atomic::{AtomicBool, Ordering},
-	time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, iter::once, net::IpAddr, time::Duration};
 
 use axum::extract::State;
 use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt};
+use http::StatusCode;
 use ruma::{
 	CanonicalJsonObject, CanonicalJsonValue, MilliSecondsSinceUnixEpoch, OwnedDeviceId,
 	OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, ServerName, TransactionId, UserId,
 	api::{
-		error::ErrorKind,
+		error::{ErrorKind, LimitExceededErrorData},
 		federation::transactions::{
 			edu::{
 				DeviceListUpdateContent, DirectDeviceContent, Edu, PresenceContent,
@@ -28,10 +23,14 @@ use ruma::{
 	to_device::DeviceIdOrAllDevices,
 	uint,
 };
+use tokio::{
+	sync::mpsc::unbounded_channel,
+	time::{Instant, timeout_at},
+};
 use tuwunel_core::{
 	Err, Error, Result, debug,
 	debug::INFO_SPAN_LEVEL,
-	debug_warn, defer, err, error,
+	debug_warn, err, error,
 	itertools::Itertools,
 	result::LogErr,
 	smallvec::SmallVec,
@@ -46,13 +45,18 @@ use tuwunel_core::{
 };
 use tuwunel_service::{
 	Services,
-	rooms::state_res::{is_topologically_sorted_in_place, topological_sort},
+	rooms::{
+		event_handler::ingest::{Pdu as IngestPdu, Pdus as IngestPdus},
+		state_res::{is_topologically_sorted_in_place, topological_sort},
+	},
 	sending::{EDU_LIMIT, PDU_LIMIT},
 };
 
 use crate::{ClientIp, Ruma};
 
 type ResolvedMap = BTreeMap<OwnedEventId, Result>;
+type RoomResults = SmallVec<[(OwnedEventId, Result); 1]>;
+type RoomPduIds = SmallVec<[OwnedEventId; 1]>;
 type RoomsPdus = SmallVec<[RoomPdus; 1]>;
 type RoomPdus = (OwnedRoomId, TxnPdus);
 type TxnPdus = SmallVec<[(usize, Pdu); 1]>;
@@ -61,6 +65,13 @@ type Pdu = (OwnedRoomId, OwnedEventId, CanonicalJsonObject);
 /// Recipient devices of one `AllDevices` to-device send paired with their
 /// inbox counts.
 type Deliveries = SmallVec<[(OwnedDeviceId, u64); 1]>;
+
+struct Txn<'a> {
+	origin: &'a ServerName,
+	txn_id: &'a TransactionId,
+	started: Instant,
+	deadline: Instant,
+}
 
 /// # `PUT /_matrix/federation/v1/send/{txnId}`
 ///
@@ -104,13 +115,20 @@ pub(crate) async fn send_transaction_message_route(
 		.notify_peer_alive(body.origin())
 		.await;
 
-	let txn_start_time = Instant::now();
-	trace!(
-		pdus = body.pdus.len(),
-		edus = body.edus.len(),
-		elapsed = ?txn_start_time.elapsed(),
-		"Starting txn",
-	);
+	let timeout = Duration::from_secs(services.config.federation_transaction_timeout);
+	let started = Instant::now();
+	let deadline = started
+		.checked_add(timeout)
+		.expect("deadline within Instant range");
+
+	let txn = Txn {
+		origin: body.origin(),
+		txn_id: &body.transaction_id,
+		started,
+		deadline,
+	};
+
+	trace!(pdus = body.pdus.len(), edus = body.edus.len(), "Starting txn");
 
 	let pdus = body
 		.pdus
@@ -138,21 +156,12 @@ pub(crate) async fn send_transaction_message_route(
 				.ok()
 		});
 
-	let results = handle(
-		&services,
-		&client,
-		body.origin(),
-		&body.transaction_id,
-		txn_start_time,
-		pdus,
-		edus,
-	)
-	.await?;
+	let results = handle(&services, &client, &txn, pdus, edus).await?;
 
 	debug!(
 		pdus = body.pdus.len(),
 		edus = body.edus.len(),
-		elapsed = ?txn_start_time.elapsed(),
+		elapsed = ?txn.started.elapsed(),
 		"Finished txn",
 	);
 
@@ -162,6 +171,15 @@ pub(crate) async fn send_transaction_message_route(
 		{
 			warn!("Incoming PDU failed {id}: {e:?}");
 		}
+	}
+
+	if Instant::now() >= txn.deadline {
+		warn!(
+			origin = %txn.origin,
+			txn_id = %txn.txn_id,
+			elapsed = ?txn.started.elapsed(),
+			"Transaction processing ran past the deadline.",
+		);
 	}
 
 	Ok(send_transaction_message::v1::Response {
@@ -175,15 +193,13 @@ pub(crate) async fn send_transaction_message_route(
 async fn handle(
 	services: &Services,
 	client: &IpAddr,
-	origin: &ServerName,
-	txn_id: &TransactionId,
-	started: Instant,
+	txn: &Txn<'_>,
 	pdus: impl Stream<Item = (usize, Pdu)> + Send,
 	edus: impl Stream<Item = (usize, Edu)> + Send,
 ) -> Result<ResolvedMap> {
-	let results = handle_pdus(services, client, origin, txn_id, started, pdus).await?;
+	let results = handle_pdus(services, client, txn, pdus).await?;
 
-	handle_edus(services, client, origin, txn_id, edus).await?;
+	handle_edus(services, client, txn, edus).await?;
 
 	Ok(results)
 }
@@ -191,9 +207,7 @@ async fn handle(
 async fn handle_pdus(
 	services: &Services,
 	client: &IpAddr,
-	origin: &ServerName,
-	txn_id: &TransactionId,
-	started: Instant,
+	txn: &Txn<'_>,
 	pdus: impl Stream<Item = (usize, Pdu)> + Send,
 ) -> Result<ResolvedMap> {
 	pdus.collect()
@@ -212,8 +226,8 @@ async fn handle_pdus(
 		.map_ok(IterStream::try_stream)
 		.try_flatten_stream()
 		.broad_and_then(async |(room_id, pdus)| {
-			handle_room(services, client, origin, txn_id, started, room_id, pdus)
-				.map_ok(ResolvedMap::into_iter)
+			handle_room(services, client, txn, room_id, pdus)
+				.map_ok(IntoIterator::into_iter)
 				.map_ok(IterStream::try_stream)
 				.await
 		})
@@ -231,34 +245,78 @@ async fn handle_pdus(
 async fn handle_room(
 	services: &Services,
 	_client: &IpAddr,
-	origin: &ServerName,
-	txn_id: &TransactionId,
-	txn_start_time: Instant,
+	txn: &Txn<'_>,
 	ref room_id: OwnedRoomId,
 	pdus: TxnPdus,
-) -> Result<ResolvedMap> {
+) -> Result<RoomResults> {
 	let pdus = sort_pdus(pdus).await;
+
+	let expected: RoomPduIds = pdus
+		.iter()
+		.map(|(_, (_, event_id, _))| event_id.clone())
+		.collect();
+
+	let batch: IngestPdus = pdus
+		.into_iter()
+		.enumerate()
+		.map(|(ri, (ti, (_, event_id, value)))| IngestPdu {
+			txn_index: ti,
+			batch_index: ri,
+			event_id,
+			value,
+		})
+		.collect();
+
+	let (sender, mut receiver) = unbounded_channel();
 
 	services
 		.event_handler
-		.mutex_federation
-		.lock(room_id)
-		.then(async |_lock| {
-			pdus.into_iter()
-				.enumerate()
-				.try_stream()
-				.and_then(async |pdu| {
-					services.server.check_running().map(|()| pdu) // interruption point
-				})
-				.and_then(|(ri, (ti, (room_id, event_id, value)))| {
-					let meta = (origin, txn_id, txn_start_time, ti);
-					let pdu = (ri, (room_id, event_id, value));
-					handle_pdu(services, meta, pdu).map(Ok)
-				})
-				.try_collect()
-				.await
-		})
-		.await
+		.ingest_room(txn.origin, room_id, batch, sender);
+
+	let mut results = RoomResults::with_capacity(expected.len());
+
+	while results.len() < expected.len() {
+		match timeout_at(txn.deadline, receiver.recv()).await {
+			| Ok(Some(result)) => results.push(result),
+			| Err(_) => break,
+			| Ok(None) => {
+				services.server.check_running()?;
+
+				// A dead task must fail the txn for redelivery; senders back off
+				// on the rate-limit status where a plain 400 retries immediately.
+				return Err(Error::Request(
+					ErrorKind::LimitExceeded(LimitExceededErrorData { retry_after: None }),
+					"Ingest ended before the room's batch completed.".into(),
+					StatusCode::TOO_MANY_REQUESTS,
+				));
+			},
+		}
+	}
+
+	// The task ingests in batch order, so results form a prefix of expected.
+	let received = results.len();
+
+	// Release builds elide the spans, so events carry their own context.
+	if let Some(in_flight) = expected.get(received) {
+		warn!(
+			origin = %txn.origin, txn_id = %txn.txn_id, %room_id, %in_flight,
+			deferred = expected.len().saturating_sub(received),
+			"Deadline reached; deferring PDUs still processing.",
+		);
+	}
+
+	results.extend(
+		expected
+			.into_iter()
+			.skip(received)
+			.map(|event_id| (event_id, Err(deferred()))),
+	);
+
+	Ok(results)
+}
+
+fn deferred() -> Error {
+	err!(Request(Unknown("Processing deferred past the transaction deadline")))
 }
 
 /// Reorder a room's transaction PDUs so each event follows the in-batch events
@@ -326,66 +384,15 @@ fn prev_event_ids(value: &CanonicalJsonObject) -> impl Iterator<Item = &str> + '
 		.filter_map(CanonicalJsonValue::as_str)
 }
 
-#[tracing::instrument(
-	name = "pdu",
-	level = INFO_SPAN_LEVEL,
-	skip_all,
-	fields(%event_id, %ti, %ri)
-)]
-async fn handle_pdu(
-	services: &Services,
-	(origin, txn_id, txn_start_time, ti): (&ServerName, &TransactionId, Instant, usize),
-	(ri, (ref room_id, event_id, value)): (usize, Pdu),
-) -> (OwnedEventId, Result) {
-	let pdu_start_time = Instant::now();
-	let completed: AtomicBool = Default::default();
-	defer! {{
-		if completed.load(Ordering::Acquire) {
-			return;
-		}
-
-		if pdu_start_time.elapsed() >= Duration::from_secs(services.config.client_request_timeout) {
-			error!(
-				%origin, %txn_id, %room_id, %event_id, %ri, %ti,
-				elapsed = ?pdu_start_time.elapsed(),
-				"Incoming transaction processing timed out.",
-			);
-		} else {
-			debug_warn!(
-				%origin, %txn_id, %room_id, %event_id, %ri, %ti,
-				elapsed = ?pdu_start_time.elapsed(),
-				"Incoming transaction processing interrupted.",
-			);
-		}
-	}}
-
-	let result = services
-		.event_handler
-		.handle_incoming_pdu(origin, room_id, &event_id, value, true)
-		.map_ok(|_| ())
-		.await;
-
-	completed.store(true, Ordering::Release);
-	debug!(
-		%event_id, ri, ti,
-		pdu_elapsed = ?pdu_start_time.elapsed(),
-		txn_elapsed = ?txn_start_time.elapsed(),
-		"Finished PDU",
-	);
-
-	(event_id.clone(), result)
-}
-
 #[tracing::instrument(name = "edus", level = "debug", skip_all)]
 async fn handle_edus(
 	services: &Services,
 	client: &IpAddr,
-	origin: &ServerName,
-	txn_id: &TransactionId,
+	txn: &Txn<'_>,
 	edus: impl Stream<Item = (usize, Edu)> + Send,
 ) -> Result {
 	edus.for_each_concurrent(automatic_width(), |(i, edu)| {
-		handle_edu(services, client, origin, txn_id, i, edu)
+		handle_edu(services, client, txn, i, edu)
 	})
 	.await;
 
@@ -398,14 +405,9 @@ async fn handle_edus(
 	skip_all,
 	fields(%i),
 )]
-async fn handle_edu(
-	services: &Services,
-	client: &IpAddr,
-	origin: &ServerName,
-	_txn_id: &TransactionId,
-	i: usize,
-	edu: Edu,
-) {
+async fn handle_edu(services: &Services, client: &IpAddr, txn: &Txn<'_>, i: usize, edu: Edu) {
+	let origin = txn.origin;
+
 	match edu {
 		| Edu::Presence(presence) if services.server.config.allow_incoming_presence =>
 			handle_edu_presence(services, client, origin, presence).await,

@@ -85,6 +85,8 @@ fn check_observability(config: &Config) -> Result {
 	Ok(())
 }
 
+const FEDERATION_TRANSACTION_TIMEOUT_LIMIT: u64 = 86_400;
+
 fn check_network(config: &Config) -> Result {
 	#[cfg(not(unix))]
 	if config.unix_socket_path.is_some() {
@@ -99,6 +101,27 @@ fn check_network(config: &Config) -> Result {
 	let key_set = config.tls.key.is_some();
 	if certs_set ^ key_set {
 		return Err!(Config("tls", "tls.certs and tls.key must either both be set or unset"));
+	}
+
+	if config.federation_transaction_timeout == 0 {
+		return Err!(Config(
+			"federation_transaction_timeout",
+			"A deadline of zero would defer every incoming PDU and ingest nothing."
+		));
+	}
+
+	if config.federation_transaction_timeout > FEDERATION_TRANSACTION_TIMEOUT_LIMIT {
+		return Err!(Config(
+			"federation_transaction_timeout",
+			"must be at most {FEDERATION_TRANSACTION_TIMEOUT_LIMIT} seconds (one day)"
+		));
+	}
+
+	if config.federation_transaction_timeout >= config.client_request_timeout {
+		return Err!(Config(
+			"federation_transaction_timeout",
+			"must be below client_request_timeout, which bounds every request."
+		));
 	}
 
 	// A non-zero depth shards the 64-char SHA-256 hex digest into `depth`

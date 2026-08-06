@@ -759,6 +759,21 @@ pub struct Config {
 	#[serde(default = "default_federation_idle_per_host")]
 	pub federation_idle_per_host: u16,
 
+	/// Processing deadline for an incoming federation transaction's PDUs
+	/// (seconds). PDUs unfinished at the deadline are answered as per-PDU
+	/// errors so the transaction is acknowledged in time, while their ingest
+	/// continues to completion off the request. Senders do not retry PDUs
+	/// reported as errors; an event lost anyway is recovered through
+	/// backfill. The transaction's EDUs are processed after the PDU phase
+	/// without a deadline of their own. Keep below the sending server's
+	/// request timeout (Synapse waits 60 seconds); must be below
+	/// client_request_timeout.
+	///
+	/// reloadable: yes
+	/// default: 50
+	#[serde(default = "default_federation_transaction_timeout")]
+	pub federation_transaction_timeout: u64,
+
 	/// Federation sender request timeout (seconds). The time it takes for the
 	/// remote server to process sent transactions can take a while.
 	///
@@ -5149,6 +5164,8 @@ fn default_federation_keys_timeout() -> u64 { 8 }
 fn default_federation_idle_timeout() -> u64 { 25 }
 
 fn default_federation_idle_per_host() -> u16 { 1 }
+
+fn default_federation_transaction_timeout() -> u64 { 50 }
 
 fn default_sender_timeout() -> u64 { 180 }
 
