@@ -19,10 +19,11 @@ use tuwunel_core::{
 	},
 	utils::{
 		BoolExt,
-		stream::{IterStream, automatic_width},
+		stream::{BroadbandExt, IterStream},
 	},
 };
 
+use super::backoff::{Context, Disposition, FETCH_RETRY};
 use crate::{
 	fetcher::{EventWindow, Op, Opts},
 	rooms::state_res::topological_sort,
@@ -240,7 +241,8 @@ where
 /// resolves it without a federation fetch. `latest_events` is the held event
 /// the server walks back from, bounded by our forward extremities so it returns
 /// only the gap; best effort, so a failed batch or rejected event just leaves
-/// that id for the walk.
+/// that id for the walk, though the failure records a decision so a
+/// redelivery of the event re-consults the cache before refetching.
 #[implement(super::Service)]
 #[tracing::instrument(name = "missing", level = "debug", skip_all)]
 async fn prefetch_missing_events(
@@ -251,6 +253,39 @@ async fn prefetch_missing_events(
 	room_version: &RoomVersionId,
 	recursion_level: usize,
 ) {
+	if self
+		.is_suppressed(Context::Missing, incoming_event_id, FETCH_RETRY)
+		.await
+		.is_deny()
+	{
+		debug_warn!(%incoming_event_id, "Backed off from prefetching the prev gap");
+		return;
+	}
+
+	let progressed = self
+		.prefetch_batch(origin, room_id, incoming_event_id, room_version, recursion_level)
+		.await;
+
+	if progressed {
+		self.record_success(Context::Missing, incoming_event_id)
+			.await;
+	} else {
+		self.record_outcome(Context::Missing, incoming_event_id, Disposition::Transient);
+	}
+}
+
+/// Fetch and land one missing-events batch, reporting whether it landed an
+/// event new to this server. Re-landing known events is not progress; a batch
+/// that adds nothing new is the repeat vector the `Missing` context brakes.
+#[implement(super::Service)]
+async fn prefetch_batch(
+	&self,
+	origin: &ServerName,
+	room_id: &RoomId,
+	incoming_event_id: &EventId,
+	room_version: &RoomVersionId,
+	recursion_level: usize,
+) -> bool {
 	let boundary: EventWindow = self
 		.services
 		.state
@@ -268,26 +303,31 @@ async fn prefetch_missing_events(
 		.fanout_for_op();
 
 	let Ok(outcome) = self.services.fetcher.fetch(opts).await else {
-		return;
+		return false;
 	};
 
 	let Ok(events) = serde_json::from_slice::<Vec<Box<RawJsonValue>>>(&outcome.bytes) else {
-		return;
+		return false;
 	};
 
-	events
+	let landed = events
 		.into_iter()
 		.stream()
-		.for_each_concurrent(automatic_width(), async |pdu| {
+		.broad_filter_map(async |pdu| {
 			self.land_missing_event(origin, room_id, &pdu, room_version, recursion_level)
 				.await
-				.ok();
+				.ok()
+				.and_then(BoolExt::into_option)
 		})
+		.count()
 		.await;
+
+	landed > 0
 }
 
 /// Authenticate and persist one event from the missing-events batch as an
 /// outlier, deriving its id from content rather than trusting a requested id.
+/// Returns whether the event was new to this server.
 #[implement(super::Service)]
 #[tracing::instrument(name = "land", level = "trace", skip_all)]
 async fn land_missing_event(
@@ -297,7 +337,7 @@ async fn land_missing_event(
 	pdu: &RawJsonValue,
 	room_version: &RoomVersionId,
 	recursion_level: usize,
-) -> Result {
+) -> Result<bool> {
 	let value: CanonicalJsonObject = serde_json::from_str(pdu.get())
 		.map_err(|e| err!(BadServerResponse("missing-events pdu is not canonical json: {e}")))?;
 
@@ -312,6 +352,10 @@ async fn land_missing_event(
 
 	let event_id = gen_event_id(&value, room_version)?;
 
+	if self.services.timeline.pdu_exists(&event_id).await {
+		return Ok(false);
+	}
+
 	Box::pin(self.handle_outlier_pdu(
 		origin,
 		room_id,
@@ -322,5 +366,5 @@ async fn land_missing_event(
 		false,
 	))
 	.await
-	.map(|_| ())
+	.map(|_| true)
 }
