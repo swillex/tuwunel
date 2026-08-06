@@ -27,7 +27,7 @@ pub use self::{
 	builder::{Builder, Builder as PduBuilder},
 	count::Count,
 	format::{
-		check::{check_room_id, check_rules},
+		check::{OVERSIZE_PREFIX, check_room_id, check_rules},
 		from_incoming_federation, into_outgoing_federation,
 	},
 	hashes::EventHashes as EventHash,

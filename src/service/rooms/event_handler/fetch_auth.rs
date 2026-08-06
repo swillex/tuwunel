@@ -1,22 +1,22 @@
-use std::{
-	collections::{HashSet, VecDeque},
-	time::Duration,
-};
+use std::collections::{HashSet, VecDeque};
 
 use futures::{FutureExt, StreamExt, TryFutureExt};
 use ruma::{
 	CanonicalJsonObject, CanonicalJsonValue, EventId, OwnedEventId, RoomId, RoomVersionId,
-	ServerName,
+	ServerName, api::error::ErrorKind,
 };
 use tuwunel_core::{
-	debug, debug_error, debug_warn, expected, implement,
-	matrix::{PduEvent, pdu::MAX_AUTH_EVENTS},
+	Error, debug, debug_error, debug_warn, expected, implement,
+	matrix::{
+		PduEvent,
+		pdu::{MAX_AUTH_EVENTS, OVERSIZE_PREFIX},
+	},
 	trace,
 	utils::stream::{BroadbandExt, IterStream},
 	warn,
 };
 
-use super::backoff::{Context, Disposition};
+use super::backoff::{AUTH_RETRY, Context, Disposition, FETCH_RETRY};
 use crate::fetcher::{Op, Opts};
 
 /// Find the event and auth it. Once the event is validated (steps 1 - 8)
@@ -77,11 +77,7 @@ where
 				.stream()
 				.fold(pdus, async |mut pdus, (next_id, value)| {
 					if self
-						.is_suppressed(
-							Context::Auth,
-							&next_id,
-							Duration::from_mins(5)..Duration::from_hours(24),
-						)
+						.is_suppressed(Context::Auth, &next_id, AUTH_RETRY)
 						.await
 						.is_deny()
 					{
@@ -98,16 +94,18 @@ where
 						true,
 					));
 
-					if let Ok((pdu, json)) = outlier
-						.await
-						.inspect_err(|e| warn!("Authentication of event {next_id} failed: {e:?}"))
-					{
-						if next_id == id {
-							pdus.push((pdu, Some(json)));
-						}
-						self.record_success(Context::Auth, &next_id).await;
-					} else {
-						self.record_outcome(Context::Auth, &next_id, Disposition::Transient);
+					match outlier.await {
+						| Err(e) => {
+							warn!(%next_id, ?e, "Authentication of event failed");
+							self.record_outcome(Context::Auth, &next_id, disposition(&e));
+						},
+						| Ok((pdu, json)) => {
+							if next_id == id {
+								pdus.push((pdu, Some(json)));
+							}
+
+							self.record_success(Context::Auth, &next_id).await;
+						},
 					}
 
 					pdus
@@ -151,11 +149,7 @@ async fn fetch_auth_chain(
 		}
 
 		if self
-			.is_suppressed(
-				Context::Fetch,
-				&next_id,
-				Duration::from_mins(2)..Duration::from_hours(8),
-			)
+			.is_suppressed(Context::Fetch, &next_id, FETCH_RETRY)
 			.await
 			.is_deny()
 		{
@@ -217,4 +211,16 @@ async fn fetch_auth_chain(
 	}
 
 	(event_id.to_owned(), None, events_in_reverse_order)
+}
+
+/// The fetcher verified the content's computed id, so a `check_rules` field
+/// limit is content-addressed and cannot heal through another copy. The
+/// total-size limit stays `Transient`: its measurement counts the id-exempt
+/// `signatures`, which any responder can inflate on a genuine event.
+fn disposition(e: &Error) -> Disposition {
+	match e {
+		| Error::Request(ErrorKind::TooLarge, msg, _) if !msg.starts_with(OVERSIZE_PREFIX) =>
+			Disposition::Saturated,
+		| _ => Disposition::Transient,
+	}
 }

@@ -4,7 +4,7 @@ use ruma::EventId;
 use tuwunel_core::{
 	implement,
 	utils::{
-		continue_exponential_backoff,
+		continue_exponential_backoff, exponential_backoff_streak_cap,
 		stream::{ReadyExt, TryIgnore},
 		time::now_secs,
 	},
@@ -26,12 +26,19 @@ const SUPPRESS_AFTER: u32 = 3;
 pub(super) const UPGRADE_RETRY: Range<Duration> =
 	Duration::from_mins(5)..Duration::from_hours(24);
 
+/// Retry window for the `Auth` context.
+pub(super) const AUTH_RETRY: Range<Duration> = Duration::from_mins(5)..Duration::from_hours(24);
+
+/// Retry window for the `Fetch` and `Missing` contexts.
+pub(super) const FETCH_RETRY: Range<Duration> = Duration::from_mins(2)..Duration::from_hours(8);
+
 /// Federation step that recorded a decision; the key's leading discriminant.
 #[derive(Clone, Copy)]
 pub(super) enum Context {
 	Fetch = 0,
 	Auth = 1,
 	Upgrade = 2,
+	Missing = 3,
 }
 
 impl From<Context> for u8 {
@@ -41,6 +48,7 @@ impl From<Context> for u8 {
 			| Context::Fetch => 0,
 			| Context::Auth => 1,
 			| Context::Upgrade => 2,
+			| Context::Missing => 3,
 		}
 	}
 }
@@ -55,6 +63,11 @@ pub(super) enum Disposition {
 	Pending = 0,
 	Transient = 1,
 	Permanent = 2,
+
+	/// An id-verified content failure that cannot heal: it lifts the try
+	/// count to the curve's saturation point, so suppression starts at the
+	/// cap yet stays time-bounded.
+	Saturated = 3,
 }
 
 /// Verdict from consulting the store before a federation step.
@@ -65,8 +78,9 @@ pub(super) enum Suppression {
 
 #[derive(Default)]
 struct Summary {
-	total: u32,
+	tries: u32,
 	pending: u32,
+	saturated: bool,
 	latest_secs: u64,
 	latest_class: Disposition,
 }
@@ -77,6 +91,7 @@ impl From<u64> for Disposition {
 		match disc {
 			| 1 => Self::Transient,
 			| 2 => Self::Permanent,
+			| 3 => Self::Saturated,
 			| _ => Self::Pending,
 		}
 	}
@@ -89,6 +104,7 @@ impl From<Disposition> for u64 {
 			| Disposition::Pending => 0,
 			| Disposition::Transient => 1,
 			| Disposition::Permanent => 2,
+			| Disposition::Saturated => 3,
 		}
 	}
 }
@@ -102,7 +118,9 @@ impl Summary {
 	fn tally(mut self, (_, (class, secs)): (Ignore, (u64, u64))) -> Self {
 		let class = Disposition::from(class);
 
-		self.total = self.total.saturating_add(1);
+		self.tries = self.tries.saturating_add(1);
+		self.saturated |= matches!(class, Disposition::Saturated);
+
 		if matches!(class, Disposition::Pending) {
 			self.pending = self.pending.saturating_add(1);
 		}
@@ -165,7 +183,7 @@ pub(super) async fn is_suppressed(
 		.ready_fold(Summary::default(), Summary::tally)
 		.await;
 
-	if summary.total == 0 {
+	if summary.tries == 0 {
 		return Suppression::Allow;
 	}
 
@@ -175,9 +193,15 @@ pub(super) async fn is_suppressed(
 
 	let elapsed = Duration::from_secs(now_secs().saturating_sub(summary.latest_secs));
 	let (tries, rate_ok) = match summary.latest_class {
-		| Disposition::Pending => (summary.pending, summary.pending >= SUPPRESS_AFTER),
-		| _ => (summary.total, true),
+		| Disposition::Pending if !summary.saturated =>
+			(summary.pending, summary.pending >= SUPPRESS_AFTER),
+		| _ => (summary.tries, true),
 	};
+
+	let tries = summary
+		.saturated
+		.then(|| tries.max(exponential_backoff_streak_cap(range.start, range.end)))
+		.unwrap_or(tries);
 
 	(rate_ok && continue_exponential_backoff(range.start, range.end, elapsed, tries))
 		.then_some(Suppression::Deny)

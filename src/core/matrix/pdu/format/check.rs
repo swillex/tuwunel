@@ -7,6 +7,11 @@ use serde_json::to_string as to_json_string;
 use super::super::{MAX_AUTH_EVENTS, MAX_PDU_BYTES, MAX_PREV_EVENTS, Pdu};
 use crate::{Err, Result, err};
 
+/// Message prefix distinguishing the total-size failure from the field
+/// limits: its measurement counts the id-exempt `signatures`, so it is not
+/// bound to the event's computed id.
+pub const OVERSIZE_PREFIX: &str = "PDU is larger than maximum of";
+
 /// Verifies that a parsed PDU belongs to the expected room.
 ///
 /// The comparison uses the room ID retained in the stored representation. A
@@ -52,7 +57,7 @@ pub fn check_rules(pdu: &CanonicalJsonObject, rules: &EventFormatRules) -> Resul
 		.map_err(|e| err!(Request(BadJson("Failed to serialize canonical JSON: {e}"))))?;
 
 	if json.len() > MAX_PDU_BYTES {
-		return Err!(Request(TooLarge("PDU is larger than maximum of {MAX_PDU_BYTES} bytes")));
+		return Err!(Request(TooLarge("{OVERSIZE_PREFIX} {MAX_PDU_BYTES} bytes")));
 	}
 
 	// Check the presence, type and length of the `type` field.
