@@ -240,7 +240,7 @@ version = "0.15"
 
 [workspace.dependencies.jevmalloc]
 git = "https://github.com/matrix-construct/jevmalloc"
-rev = "192b66e1a4d2c16bd6db7a84385ecb9c20889637"
+rev = "a64d1090e3a6bec3db294f80b59f6b8fe91a73d5"
 
 [workspace.dependencies.jsonwebtoken]
 version = "10.3"
@@ -431,7 +431,7 @@ default-features = false
 
 [workspace.dependencies.rust-rocksdb]
 git = "https://github.com/matrix-construct/rust-rocksdb"
-rev = "842a4c25d5e8b86e4c858ba98bdfabe24adb2641"
+rev = "6396d0165d4285698b45429d35446ada89e9df67"
 default-features = false
 features = [
 	"bzip2",
