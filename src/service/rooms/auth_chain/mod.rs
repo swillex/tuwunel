@@ -38,8 +38,7 @@ pub struct Service {
 }
 
 struct Data {
-	authchainkey_authchain: Arc<Map>,
-	shorteventid_authchain: Arc<Map>,
+	cache: Option<Arc<Map>>,
 }
 
 type Bucket<'a> = BTreeSet<(ShortEventId, &'a EventId)>;
@@ -51,15 +50,19 @@ impl crate::Service for Service {
 		Ok(Arc::new(Self {
 			services: args.services.clone(),
 			db: Data {
-				authchainkey_authchain: args.db["authchainkey_authchain"].clone(),
-				shorteventid_authchain: args.db["shorteventid_authchain"].clone(),
+				cache: args
+					.db
+					.get("roomidauthchainkey_distinctchain")
+					.ok()
+					.cloned(),
 			},
 		}))
 	}
 
 	async fn clear_cache(&self) {
-		self.db.authchainkey_authchain.clear().await;
-		self.db.shorteventid_authchain.clear().await;
+		if let Some(cache) = &self.db.cache {
+			cache.clear().await;
+		}
 	}
 
 	fn name(&self) -> &str { crate::service::make_name(std::module_path!()) }
@@ -181,7 +184,10 @@ where
 	let starting_shortids = starting_events.clone().map(at!(0));
 
 	let build_chain = async |(shortid, event_id): (ShortEventId, &'a EventId)| {
-		if let Ok(cached) = self.get_cached_auth_chain(once(shortid)).await {
+		if let Ok(cached) = self
+			.get_cached_auth_chain(room_id, once(shortid))
+			.await
+		{
 			return cached;
 		}
 
@@ -190,7 +196,7 @@ where
 			.collect()
 			.await;
 
-		self.put_cached_auth_chain(once(shortid), auth_chain.as_slice());
+		self.put_cached_auth_chain(room_id, once(shortid), auth_chain.as_slice());
 		debug!(
 			?event_id,
 			elapsed = ?started.elapsed(),
@@ -201,7 +207,7 @@ where
 	};
 
 	let cache_chain = move |chunk_cache: &Vec<_>| {
-		self.put_cached_auth_chain(starting_shortids, chunk_cache.as_slice());
+		self.put_cached_auth_chain(room_id, starting_shortids, chunk_cache.as_slice());
 		debug!(
 			chunk_cache_length = ?chunk_cache.len(),
 			elapsed = ?started.elapsed(),
@@ -209,7 +215,7 @@ where
 		);
 	};
 
-	self.get_cached_auth_chain(starting_events.clone().map(at!(0)))
+	self.get_cached_auth_chain(room_id, starting_events.clone().map(at!(0)))
 		.map_ok(IntoIterator::into_iter)
 		.map_ok(IterStream::try_stream)
 		.or_else(async move |_| {
@@ -330,17 +336,19 @@ pub fn get_event_auth_chain_ids<'a>(
 		chain_len = auth_chain.len(),
 	)
 )]
-fn put_cached_auth_chain<I>(&self, key: I, auth_chain: &[ShortEventId])
+fn put_cached_auth_chain<I>(&self, room_id: &RoomId, key: I, auth_chain: &[ShortEventId])
 where
 	I: Iterator<Item = ShortEventId> + Clone + Send,
 {
+	let Some(cache) = &self.db.cache else {
+		return;
+	};
+
 	let key = key.collect::<CacheKey>();
 
 	debug_assert!(!key.is_empty(), "auth_chain key must not be empty");
 
-	self.db
-		.authchainkey_authchain
-		.put(key.as_slice(), auth_chain);
+	cache.put((room_id, key.as_slice()), auth_chain);
 }
 
 #[implement(Service)]
@@ -353,33 +361,24 @@ where
 		key_len = %key.clone().count()
 	),
 )]
-async fn get_cached_auth_chain<I>(&self, key: I) -> Result<Vec<ShortEventId>>
+async fn get_cached_auth_chain<I>(&self, room_id: &RoomId, key: I) -> Result<Vec<ShortEventId>>
 where
 	I: Iterator<Item = ShortEventId> + Clone + Send,
 {
-	let key = key.collect::<CacheKey>();
-
-	if key.is_empty() {
+	if key.clone().next().is_none() {
 		return Ok(Vec::new());
 	}
 
-	// On miss, fall back to the single-event legacy table for older entries.
-	let chain = self
+	let cache = self
 		.db
-		.authchainkey_authchain
-		.qry(key.as_slice())
-		.map_err(|_| err!(Request(NotFound("auth_chain not cached"))))
-		.or_else(async |e| {
-			if key.len() > 1 {
-				return Err(e);
-			}
+		.cache
+		.as_ref()
+		.ok_or_else(|| err!(Request(NotFound("auth_chain cache unavailable"))))?;
+	let key = key.collect::<CacheKey>();
 
-			self.db
-				.shorteventid_authchain
-				.qry(&key[0])
-				.map_err(|_| err!(Request(NotFound("auth_chain not found"))))
-				.await
-		})
+	let chain = cache
+		.qry(&(room_id, key.as_slice()))
+		.map_err(|_| err!(Request(NotFound("auth_chain not cached"))))
 		.await?
 		.as_chunks::<{ size_of::<u64>() }>()
 		.0

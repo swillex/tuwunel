@@ -463,23 +463,25 @@ async fn sweep(
 				.await,
 	};
 
-	// Chains are dedup'd in the short id domain, so a stale reference in a
-	// key or a value poisons the row either way.
-	let authchain = db["shorteventid_authchain"]
-		.raw_stream()
-		.ignore_err();
+	// A stale reference in either side poisons the row. Malformed cache rows
+	// are equally disposable and cleared by the repair lane.
+	let (dirty, entries) = match db.get("roomidauthchainkey_distinctchain") {
+		| Err(_) => (0, 0),
+		| Ok(cache) =>
+			cache
+				.raw_stream()
+				.ignore_err()
+				.ready_fold((0_u64, 0_u64), |(dirty, entries), (key, chain)| {
+					let key = auth_chain_shortids(key);
+					let hit = key
+						.is_none_or(|key| references(key, &event_stale, &statekey_stale))
+						|| !chain.len().is_multiple_of(size_of::<u64>())
+						|| references(chain, &event_stale, &statekey_stale);
 
-	let (dirty, entries) = db["authchainkey_authchain"]
-		.raw_stream()
-		.ignore_err()
-		.chain(authchain)
-		.ready_fold((0_u64, 0_u64), |(dirty, entries), (key, chain)| {
-			let hit = references(key, &event_stale, &statekey_stale)
-				|| references(chain, &event_stale, &statekey_stale);
-
-			(dirty.saturating_add(u64::from(hit)), entries.saturating_add(1))
-		})
-		.await;
+					(dirty.saturating_add(u64::from(hit)), entries.saturating_add(1))
+				})
+				.await,
+	};
 
 	// ready_fold rather than ready_filter_map: the higher-ranked adapter
 	// fails the boot coroutine's Send obligation over cursor-borrowed items.
@@ -738,6 +740,17 @@ fn bits_of(shorts: &[u64], words: usize) -> Bits {
 		})
 }
 
+fn auth_chain_shortids(key: &[u8]) -> Option<&[u8]> {
+	let sep = key.iter().position(|&byte| byte == SEP)?;
+	let (room_id, shortids) = key.split_at(sep);
+	let shortids = shortids.get(1..)?;
+
+	(!room_id.is_empty()
+		&& !shortids.is_empty()
+		&& shortids.len().is_multiple_of(size_of::<u64>()))
+	.then_some(shortids)
+}
+
 fn references(bytes: &[u8], event_stale: &[u64], statekey_stale: &[u64]) -> bool {
 	bytes
 		.as_chunks::<{ size_of::<u64>() }>()
@@ -762,4 +775,31 @@ fn get_bit(bits: &[u64], index: u64) -> bool {
 		.ok()
 		.and_then(|word| bits.get(word))
 		.is_some_and(|word| word & (1_u64 << (index % 64)) != 0)
+}
+
+#[cfg(test)]
+mod tests {
+	use ruma::room_id;
+	use tuwunel_database::serialize_to_vec;
+
+	use super::auth_chain_shortids;
+
+	#[test]
+	fn auth_chain_shortids_extracts_room_tuple_suffix() {
+		let room_id = room_id!("!auth-chain-cache:example.org");
+		let shortids = [1_u64, 0xFF00_0000_0000_0002];
+		let key = serialize_to_vec((room_id, shortids.as_slice())).expect("serialize cache key");
+		let expected = serialize_to_vec(shortids.as_slice()).expect("serialize short ids");
+
+		assert_eq!(auth_chain_shortids(&key), Some(expected.as_slice()));
+	}
+
+	#[test]
+	fn auth_chain_shortids_rejects_malformed_keys() {
+		assert_eq!(auth_chain_shortids(b""), None);
+		assert_eq!(auth_chain_shortids(b"!room:example.org"), None);
+		assert_eq!(auth_chain_shortids(b"\xFF\0\0\0\0\0\0\0\x01"), None);
+		assert_eq!(auth_chain_shortids(b"!room:example.org\xFF"), None);
+		assert_eq!(auth_chain_shortids(b"!room:example.org\xFF\0"), None);
+	}
 }

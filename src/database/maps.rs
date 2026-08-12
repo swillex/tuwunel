@@ -6,7 +6,8 @@ use tuwunel_core::Result;
 use crate::{
 	Engine, Map,
 	engine::descriptor::{
-		self, CacheDisp, Descriptor, RANDOM_SMALL as PRIVATE_READ_SYNC_DESCRIPTOR,
+		self, CacheDisp, DROPPED as AUTH_CHAIN_DROPPED_DESCRIPTOR, Descriptor,
+		RANDOM_CACHE as ROOM_AUTH_CHAIN_DESCRIPTOR, RANDOM_SMALL as PRIVATE_READ_SYNC_DESCRIPTOR,
 	},
 };
 
@@ -67,14 +68,7 @@ pub(super) static MAPS: &[Descriptor] = &[
 	},
 	Descriptor {
 		name: "authchainkey_authchain",
-		cache_disp: CacheDisp::SharedWith("shorteventid_authchain"),
-		compression: CompressionType::None,
-		cache_shards: 32,
-		index_size: 1024,
-		block_size: 4096,
-		key_size_hint: Some(8), // intentionally match shorteventid_authchain
-		val_size_hint: Some(256),
-		..descriptor::RANDOM_CACHE
+		..AUTH_CHAIN_DROPPED_DESCRIPTOR
 	},
 	Descriptor {
 		name: "backupid_algorithm",
@@ -304,6 +298,16 @@ pub(super) static MAPS: &[Descriptor] = &[
 		..descriptor::RANDOM_SMALL
 	},
 	Descriptor {
+		name: "roomidauthchainkey_distinctchain",
+		compression: CompressionType::None,
+		cache_shards: 32,
+		index_size: 1024,
+		block_size: 4096,
+		key_size_hint: Some(64),
+		val_size_hint: Some(256),
+		..ROOM_AUTH_CHAIN_DESCRIPTOR
+	},
+	Descriptor {
 		name: "roomid_inviteviaservers",
 		..descriptor::RANDOM_SMALL
 	},
@@ -444,12 +448,7 @@ pub(super) static MAPS: &[Descriptor] = &[
 	},
 	Descriptor {
 		name: "shorteventid_authchain",
-		cache_disp: CacheDisp::SharedWith("authchainkey_authchain"),
-		key_size_hint: Some(8),
-		val_size_hint: Some(256),
-		index_size: 512,
-		block_size: 4096,
-		..descriptor::SEQUENTIAL
+		..AUTH_CHAIN_DROPPED_DESCRIPTOR
 	},
 	Descriptor {
 		name: "shorteventid_eventid",

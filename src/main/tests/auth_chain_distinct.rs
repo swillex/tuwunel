@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-use std::{env::var, fs::remove_dir_all, path::PathBuf, process::id as process_id};
+use std::{env::var, fs::remove_dir_all, iter::once, path::PathBuf, process::id as process_id};
 
 use futures::TryStreamExt;
 use serde_json::json;
@@ -11,6 +11,7 @@ use tuwunel_core::{
 		CanonicalJsonObject, EventId, OwnedEventId, RoomId, RoomVersionId, event_id, room_id,
 	},
 };
+use tuwunel_database::serialize_key;
 use tuwunel_service::Services;
 
 const NUM_BUCKETS: u64 = 50;
@@ -22,7 +23,7 @@ impl Drop for DatabasePath {
 }
 
 #[test]
-fn event_ids_iter_is_distinct_for_auth_diamond() -> Result {
+fn auth_chain_cache_is_distinct_and_room_scoped() -> Result {
 	let root = var("TMPDIR").unwrap_or_else(|_| "/nvme/target/tmp".into());
 	let path = PathBuf::from(root).join(format!("tuwunel-auth-chain-distinct-{}", process_id()));
 	let db_path = DatabasePath(path);
@@ -55,6 +56,7 @@ fn event_ids_iter_is_distinct_for_auth_diamond() -> Result {
 
 async fn exercise(services: &Services) -> Result {
 	let room_id = room_id!("!auth-chain-distinct:localhost");
+	let foreign_room_id = room_id!("!auth-chain-foreign:localhost");
 	let left = event_id!("$left:localhost");
 	let tail = event_id!("$tail:localhost");
 
@@ -76,6 +78,31 @@ async fn exercise(services: &Services) -> Result {
 		.await?;
 
 	assert_eq!(chain, [tail.to_owned()]);
+
+	let cache = services
+		.db
+		.get("roomidauthchainkey_distinctchain")?;
+	let cache_key = serialize_key((room_id, [left_short].as_slice()))?;
+
+	cache.exists(&cache_key).await?;
+
+	let foreign_chain: Vec<_> = services
+		.auth_chain
+		.event_ids_iter(foreign_room_id, &room_version, once(left))
+		.try_collect()
+		.await?;
+
+	let no_events: [OwnedEventId; 0] = [];
+
+	assert_eq!(foreign_chain, no_events);
+
+	let cached_chain: Vec<_> = services
+		.auth_chain
+		.event_ids_iter(room_id, &room_version, once(left))
+		.try_collect()
+		.await?;
+
+	assert_eq!(cached_chain, [tail.to_owned()]);
 
 	Ok(())
 }

@@ -177,14 +177,12 @@
 #
 #pdu_cache_capacity = varies by system
 
-# Maximum number of entries in the RocksDB block cache shared by the
-# `shorteventid_authchain` and `authchainkey_authchain` column
-# families: a room event's full auth chain, keyed by its short event ID
-# or by the auth chain's own key.
+# Maximum number of entries in the RocksDB block cache for the
+# `roomidauthchainkey_distinctchain` column family: a room's distinct
+# auth chain, keyed by the room ID and the chain's starting event IDs.
 #
-# Same entry-count semantics as `pdu_cache_capacity` above; see there
-# for how this becomes a byte capacity and how
-# `cache_capacity_modifier` applies.
+# Uses the entry-count and scaling behavior described for
+# `pdu_cache_capacity`.
 #
 #auth_chain_cache_capacity = varies by system
 
