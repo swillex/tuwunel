@@ -1030,13 +1030,13 @@
 #
 # example: "https://api.example.com/matrix/authorize/direct"
 #
-#teamsheet_direct_authorization_url =
+#teamsheet_direct_authorization_url = false
 
 # HMAC-SHA256 secret shared only with the TeamSheet authorization API.
 # Use at least 32 high-entropy characters and inject it from secret
 # storage.
 #
-#teamsheet_direct_authorization_secret =
+#teamsheet_direct_authorization_secret = false
 
 # Maximum complete callback duration in milliseconds. Timeout, transport,
 # non-2xx, oversized, malformed, and denied responses all fail closed.

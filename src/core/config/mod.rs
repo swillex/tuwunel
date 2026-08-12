@@ -1226,6 +1226,7 @@ pub struct Config {
 	/// derived by the homeserver from its current room state.
 	///
 	/// example: "https://api.example.com/matrix/authorize/direct"
+	#[serde(default, deserialize_with = "deserialize_optional_url")]
 	pub teamsheet_direct_authorization_url: Option<Url>,
 
 	/// HMAC-SHA256 secret shared only with the TeamSheet authorization API.
@@ -1233,6 +1234,10 @@ pub struct Config {
 	/// storage.
 	///
 	/// display: sensitive
+	#[serde(
+		default,
+		deserialize_with = "deserialize_optional_nonempty_string"
+	)]
 	pub teamsheet_direct_authorization_secret: Option<String>,
 
 	/// Maximum complete callback duration in milliseconds. Timeout, transport,
@@ -4788,6 +4793,26 @@ fn true_fn() -> bool { true }
 fn default_policy_server_request_timeout() -> u64 { 5 }
 
 fn default_teamsheet_direct_authorization_timeout_ms() -> u64 { 1000 }
+
+fn deserialize_optional_url<'de, D>(deserializer: D) -> Result<Option<Url>, D::Error>
+where
+	D: serde::Deserializer<'de>,
+{
+	let value = Option::<String>::deserialize(deserializer)?;
+	value
+		.filter(|value| !value.trim().is_empty())
+		.map(|value| Url::parse(&value).map_err(serde::de::Error::custom))
+		.transpose()
+}
+
+fn deserialize_optional_nonempty_string<'de, D>(
+	deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+	D: serde::Deserializer<'de>,
+{
+	Ok(Option::<String>::deserialize(deserializer)?.filter(|value| !value.trim().is_empty()))
+}
 
 fn default_rendezvous_session_max_bytes() -> usize { 4096 }
 

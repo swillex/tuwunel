@@ -143,6 +143,28 @@ teamsheet_direct_authorization_insecure_local = true
 }
 
 #[test]
+fn teamsheet_direct_authorization_treats_empty_optional_environment_values_as_unset() {
+	let config = config_from_toml(
+		r#"[global]
+teamsheet_direct_authorization_url = ""
+teamsheet_direct_authorization_secret = ""
+"#,
+	)
+	.unwrap();
+	assert!(
+		config
+			.teamsheet_direct_authorization_url
+			.is_none()
+	);
+	assert!(
+		config
+			.teamsheet_direct_authorization_secret
+			.is_none()
+	);
+	check(&config).unwrap();
+}
+
+#[test]
 fn ip_source_connect_info_parses() {
 	let config = config_from_toml(
 		r#"[global]
