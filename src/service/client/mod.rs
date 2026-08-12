@@ -27,6 +27,7 @@ pub struct Clients {
 	pub appservice: Client,
 	pub pusher: Client,
 	pub oauth: Client,
+	pub teamsheet_authorization: Client,
 }
 
 pub struct Service {
@@ -170,6 +171,13 @@ fn make_clients(services: &Services) -> Result<Clients> {
 		oauth: with!(cb => cb
 			.dns_resolver(Arc::clone(&services.resolver.resolver))
 			.redirect(redirect::Policy::limited(0))
+			.pool_max_idle_per_host(1)),
+
+		// Authorization carries an HMAC credential and must never forward it to
+		// a redirect target. The outer hook applies the complete request timeout.
+		teamsheet_authorization: with!("teamsheet", cb => cb
+			.dns_resolver(Arc::clone(&services.resolver.resolver))
+			.redirect(redirect::Policy::none())
 			.pool_max_idle_per_host(1)),
 	})
 }

@@ -84,6 +84,65 @@ fn ip_source_absent_parses_as_none() {
 }
 
 #[test]
+fn teamsheet_direct_authorization_requires_complete_fail_closed_configuration() {
+	for (toml, expected) in [
+		(
+			"[global]\nteamsheet_direct_authorization_required = true\n",
+			"callback is not configured",
+		),
+		(
+			"[global]\nteamsheet_direct_authorization_url = \"https://api.example/matrix/authorize/direct\"\n",
+			"URL and secret must be configured together",
+		),
+		(
+			"[global]\nteamsheet_direct_authorization_url = \"https://api.example/matrix/authorize/direct\"\nteamsheet_direct_authorization_secret = \"short\"\n",
+			"at least 32 characters",
+		),
+		(
+			"[global]\nteamsheet_direct_authorization_url = \"http://api.example/matrix/authorize/direct\"\nteamsheet_direct_authorization_secret = \"test-secret-with-at-least-32-characters\"\n",
+			"requires HTTPS",
+		),
+		(
+			"[global]\nteamsheet_direct_authorization_timeout_ms = 5001\n",
+			"between 50 and 5000 milliseconds",
+		),
+		(
+			"[global]\nteamsheet_direct_authorization_url = \"http://api.example/matrix/authorize/direct\"\nteamsheet_direct_authorization_secret = \"test-secret-with-at-least-32-characters\"\nteamsheet_direct_authorization_insecure_local = true\n",
+			"only loopback callback URLs",
+		),
+		(
+			"[global]\nteamsheet_direct_authorization_url = \"https://user:password@api.example/matrix/authorize/direct\"\nteamsheet_direct_authorization_secret = \"test-secret-with-at-least-32-characters\"\n",
+			"cannot contain credentials",
+		),
+	] {
+		let config = config_from_toml(toml).unwrap();
+		let error = check(&config).unwrap_err().to_string();
+		assert!(error.contains(expected), "{error:?} did not contain {expected:?}");
+	}
+}
+
+#[test]
+fn teamsheet_direct_authorization_accepts_https_and_explicit_local_http() {
+	for toml in [
+		r#"[global]
+teamsheet_direct_authorization_required = true
+teamsheet_direct_authorization_url = "https://api.example/matrix/authorize/direct"
+teamsheet_direct_authorization_secret = "test-secret-with-at-least-32-characters"
+teamsheet_direct_authorization_timeout_ms = 750
+"#,
+		r#"[global]
+teamsheet_direct_authorization_required = true
+teamsheet_direct_authorization_url = "http://127.0.0.1:1337/matrix/authorize/direct"
+teamsheet_direct_authorization_secret = "test-secret-with-at-least-32-characters"
+teamsheet_direct_authorization_insecure_local = true
+"#,
+	] {
+		let config = config_from_toml(toml).unwrap();
+		check(&config).unwrap();
+	}
+}
+
+#[test]
 fn ip_source_connect_info_parses() {
 	let config = config_from_toml(
 		r#"[global]

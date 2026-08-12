@@ -5,6 +5,7 @@ mod create;
 mod pdus;
 mod purge;
 mod redact;
+mod teamsheet_direct_authorization;
 
 use std::{fmt::Write, sync::Arc};
 

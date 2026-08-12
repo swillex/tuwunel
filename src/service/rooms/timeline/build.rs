@@ -64,6 +64,14 @@ pub async fn build_and_append_pdu(
 			.await?;
 	}
 
+	// TeamSheet fork extension: enforce authoritative direct-contact policy in
+	// the common local-event path before state or timeline persistence. This is
+	// intentionally not a client-route check, so alternate Matrix clients
+	// cannot bypass it.
+	self.enforce_teamsheet_direct_authorization(&pdu)
+		.boxed()
+		.await?;
+
 	// If redaction event is not authorized, do not append it to the timeline
 	if *pdu.kind() == TimelineEventType::RoomRedaction {
 		let room_version = self

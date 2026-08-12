@@ -1209,6 +1209,48 @@ pub struct Config {
 	#[serde(default = "default_policy_server_request_timeout")]
 	pub policy_server_request_timeout: u64,
 
+	/// Require TeamSheet's fail-closed direct-contact authorization callback
+	/// before a direct-room event can be persisted. When enabled, a missing or
+	/// invalid callback configuration prevents the homeserver from starting.
+	///
+	/// This is a TeamSheet fork extension. It is deliberately independent from
+	/// MSC4284 policy servers, whose transport errors fail open.
+	///
+	/// reloadable: yes
+	/// default: false
+	#[serde(default)]
+	pub teamsheet_direct_authorization_required: bool,
+
+	/// TeamSheet API endpoint for the direct-contact authorization callback.
+	/// The endpoint receives authenticated, replay-protected event facts
+	/// derived by the homeserver from its current room state.
+	///
+	/// example: "https://api.example.com/matrix/authorize/direct"
+	pub teamsheet_direct_authorization_url: Option<Url>,
+
+	/// HMAC-SHA256 secret shared only with the TeamSheet authorization API.
+	/// Use at least 32 high-entropy characters and inject it from secret
+	/// storage.
+	///
+	/// display: sensitive
+	pub teamsheet_direct_authorization_secret: Option<String>,
+
+	/// Maximum complete callback duration in milliseconds. Timeout, transport,
+	/// non-2xx, oversized, malformed, and denied responses all fail closed.
+	///
+	/// reloadable: yes
+	/// default: 1000
+	#[serde(default = "default_teamsheet_direct_authorization_timeout_ms")]
+	pub teamsheet_direct_authorization_timeout_ms: u64,
+
+	/// Permit an HTTP callback only for explicit local development. Hosted
+	/// TeamSheet deployment policy rejects this setting.
+	///
+	/// reloadable: yes
+	/// default: false
+	#[serde(default)]
+	pub teamsheet_direct_authorization_insecure_local: bool,
+
 	/// MSC3925: fold the most recent message edit (an `m.replace` relation)
 	/// into `unsigned.m.relations` on a served event as the full replacement
 	/// event, on the client read endpoints. Off by default: it adds a typed
@@ -4744,6 +4786,8 @@ impl TlsConfig {
 fn true_fn() -> bool { true }
 
 fn default_policy_server_request_timeout() -> u64 { 5 }
+
+fn default_teamsheet_direct_authorization_timeout_ms() -> u64 { 1000 }
 
 fn default_rendezvous_session_max_bytes() -> usize { 4096 }
 

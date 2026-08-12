@@ -5619,6 +5619,7 @@ dependencies = [
  "dtor",
  "futures",
  "hickory-resolver",
+ "hmac",
  "http",
  "image",
  "insta",

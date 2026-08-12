@@ -55,6 +55,7 @@ pub fn check(config: &Config) -> Result {
 
 	check_observability(config)?;
 	check_network(config)?;
+	check_teamsheet_direct_authorization(config)?;
 	check_storage(config)?;
 	check_registration(config)?;
 	check_registration_terms(config)?;
@@ -65,6 +66,87 @@ pub fn check(config: &Config) -> Result {
 	check_media_providers(config)?;
 	check_well_known_support_contact_validity(config)?;
 	check_email(config)?;
+
+	Ok(())
+}
+
+fn check_teamsheet_direct_authorization(config: &Config) -> Result {
+	let url = config.teamsheet_direct_authorization_url.as_ref();
+	let secret = config
+		.teamsheet_direct_authorization_secret
+		.as_deref();
+	let configured = url.is_some() || secret.is_some();
+
+	if config.teamsheet_direct_authorization_required && !configured {
+		return Err!(Config(
+			"teamsheet_direct_authorization_url",
+			"TeamSheet direct authorization is required but its callback is not configured."
+		));
+	}
+
+	if url.is_some() != secret.is_some() {
+		return Err!(Config(
+			"teamsheet_direct_authorization_url",
+			"TeamSheet direct authorization URL and secret must be configured together."
+		));
+	}
+
+	if let Some(secret) = secret
+		&& secret.trim().len() < 32
+	{
+		return Err!(Config(
+			"teamsheet_direct_authorization_secret",
+			"TeamSheet direct authorization secret must contain at least 32 characters."
+		));
+	}
+
+	if !(50..=5000).contains(&config.teamsheet_direct_authorization_timeout_ms) {
+		return Err!(Config(
+			"teamsheet_direct_authorization_timeout_ms",
+			"TeamSheet direct authorization timeout must be between 50 and 5000 milliseconds."
+		));
+	}
+
+	if let Some(url) = url
+		&& url.scheme() != "https"
+		&& !config.teamsheet_direct_authorization_insecure_local
+	{
+		return Err!(Config(
+			"teamsheet_direct_authorization_url",
+			"TeamSheet direct authorization requires HTTPS unless the explicit local-only \
+			 override is enabled."
+		));
+	}
+
+	if config.teamsheet_direct_authorization_insecure_local {
+		let Some(url) = url else {
+			return Err!(Config(
+				"teamsheet_direct_authorization_insecure_local",
+				"The local-only HTTP override requires a configured callback URL."
+			));
+		};
+		let is_loopback = url.host_str().is_some_and(|host| {
+			host.eq_ignore_ascii_case("localhost")
+				|| host
+					.parse::<IpAddr>()
+					.is_ok_and(|address| address.is_loopback())
+		});
+		if url.scheme() != "http" || !is_loopback {
+			return Err!(Config(
+				"teamsheet_direct_authorization_insecure_local",
+				"The local-only HTTP override accepts only loopback callback URLs."
+			));
+		}
+	}
+
+	if let Some(url) = url
+		&& (!url.username().is_empty() || url.password().is_some() || url.fragment().is_some())
+	{
+		return Err!(Config(
+			"teamsheet_direct_authorization_url",
+			"TeamSheet direct authorization URL cannot contain credentials or a fragment."
+		));
+	}
 
 	Ok(())
 }
