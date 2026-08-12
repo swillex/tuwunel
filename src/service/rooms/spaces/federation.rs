@@ -53,8 +53,15 @@ pub(super) async fn get_summary_and_children_federation(
 		"waiting for federation response"
 	);
 
-	let Some(Ok(Response { room, children, inaccessible_children })) = requests.next().await
-	else {
+	let mut response = None;
+	while let Some(result) = requests.next().await {
+		if let Ok(ok_response) = result {
+			response = Some(ok_response);
+			break;
+		}
+	}
+
+	let Some(Response { room, children, inaccessible_children }) = response else {
 		self.cache_put(current_room, None);
 		return Err!(Request(NotFound("Space room not found over federation.")));
 	};
