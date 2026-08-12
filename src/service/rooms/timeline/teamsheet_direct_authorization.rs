@@ -41,14 +41,17 @@ enum DirectAction {
 #[derive(Debug)]
 struct AuthorizationContext {
 	action: DirectAction,
-	subject: OwnedUserId,
+	subject: Option<OwnedUserId>,
+	participants: Vec<OwnedUserId>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AuthorizationPayload<'a> {
 	actor_matrix_user_id: &'a UserId,
-	subject_matrix_user_id: &'a UserId,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	subject_matrix_user_id: Option<&'a UserId>,
+	participant_matrix_user_ids: &'a [OwnedUserId],
 	action: DirectAction,
 	room_id: &'a ruma::RoomId,
 	correlation_id: &'a str,
@@ -86,7 +89,8 @@ pub(super) async fn enforce_teamsheet_direct_authorization(&self, pdu: &PduEvent
 	let nonce = random_uuid_v4();
 	let payload = AuthorizationPayload {
 		actor_matrix_user_id: pdu.sender(),
-		subject_matrix_user_id: &context.subject,
+		subject_matrix_user_id: context.subject.as_deref(),
+		participant_matrix_user_ids: &context.participants,
 		action: context.action,
 		room_id: pdu.room_id(),
 		correlation_id: &nonce,
@@ -182,6 +186,11 @@ async fn direct_authorization_context(
 		.into_iter()
 		.chain(invited)
 		.collect::<HashSet<_>>();
+	let sorted_participants = || {
+		let mut values = participants.iter().cloned().collect::<Vec<_>>();
+		values.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
+		values
+	};
 
 	if *pdu.kind() == TimelineEventType::RoomMember {
 		let content: RoomMemberEventContent = pdu.get_content()?;
@@ -199,10 +208,15 @@ async fn direct_authorization_context(
 				} else {
 					DirectAction::Invite
 				};
-				Ok(Some(AuthorizationContext { action, subject: target }))
+				Ok(Some(AuthorizationContext {
+					action,
+					subject: Some(target),
+					participants: sorted_participants(),
+				}))
 			},
-			| MembershipState::Join if target == pdu.sender() =>
-				Ok(other_participant(&participants, pdu.sender(), DirectAction::Accept)),
+			| MembershipState::Join if target == pdu.sender() => {
+				Ok(room_context(&participants, pdu.sender(), DirectAction::Accept))
+			},
 			| _ => Ok(None),
 		};
 	}
@@ -216,23 +230,28 @@ async fn direct_authorization_context(
 		DirectAction::Continue
 	};
 
-	Ok(other_participant(&participants, pdu.sender(), action))
+	Ok(room_context(&participants, pdu.sender(), action))
 }
 
-fn other_participant(
+fn room_context(
 	participants: &HashSet<OwnedUserId>,
 	sender: &UserId,
 	action: DirectAction,
 ) -> Option<AuthorizationContext> {
-	if participants.len() != 2 || !participants.contains(sender) {
+	if participants.len() < 2 || !participants.contains(sender) {
 		return None;
 	}
-
-	participants
-		.iter()
-		.find(|participant| participant.as_str() != sender.as_str())
-		.cloned()
-		.map(|subject| AuthorizationContext { action, subject })
+	let subject = (participants.len() == 2)
+		.then(|| {
+			participants
+				.iter()
+				.find(|participant| participant.as_str() != sender.as_str())
+				.cloned()
+		})
+		.flatten();
+	let mut participants = participants.iter().cloned().collect::<Vec<_>>();
+	participants.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
+	Some(AuthorizationContext { action, subject, participants })
 }
 
 fn hmac_signature(secret: &str, timestamp: &str, nonce: &str, body: &[u8]) -> String {
@@ -286,8 +305,8 @@ mod tests {
 	use url::Url;
 
 	use super::{
-		AuthorizationPayload, DirectAction, hmac_signature, other_participant, random_uuid_v4,
-		request_authorization,
+		AuthorizationPayload, DirectAction, hmac_signature, random_uuid_v4,
+		request_authorization, room_context,
 	};
 
 	const SECRET: &str = "test-secret-with-at-least-32-characters";
@@ -298,14 +317,15 @@ mod tests {
 	fn exact_two_person_state_selects_the_authoritative_counterparty() {
 		let participants: HashSet<OwnedUserId> =
 			[owned_user_id!("@actor:example.org"), owned_user_id!("@subject:example.org")].into();
-		let context = other_participant(
+		let context = room_context(
 			&participants,
 			owned_user_id!("@actor:example.org").as_ref(),
 			DirectAction::Send,
 		)
 		.expect("two-person room has a subject");
 
-		assert_eq!(context.subject, owned_user_id!("@subject:example.org"));
+		assert_eq!(context.subject, Some(owned_user_id!("@subject:example.org")));
+		assert_eq!(context.participants.len(), 2);
 	}
 
 	#[test]
@@ -314,19 +334,19 @@ mod tests {
 		let subject = owned_user_id!("@subject:example.org");
 		let third = owned_user_id!("@third:example.org");
 		assert!(
-			other_participant(&[actor.clone()].into(), actor.as_ref(), DirectAction::Continue,)
+			room_context(&[actor.clone()].into(), actor.as_ref(), DirectAction::Continue,)
 				.is_none()
 		);
 		assert!(
-			other_participant(
+			room_context(
 				&[actor.clone(), subject, third].into(),
 				actor.as_ref(),
 				DirectAction::Continue,
 			)
-			.is_none()
+			.is_some_and(|context| context.subject.is_none() && context.participants.len() == 3)
 		);
 		assert!(
-			other_participant(
+			room_context(
 				&[owned_user_id!("@other:example.org"), owned_user_id!("@subject:example.org")]
 					.into(),
 				actor.as_ref(),
@@ -342,11 +362,11 @@ mod tests {
 			SECRET,
 			TIMESTAMP,
 			NONCE,
-			br#"{"actorMatrixUserId":"@actor:example.org","subjectMatrixUserId":"@subject:example.org","action":"send","roomId":"!direct:example.org","correlationId":"63fdb10e-640d-4494-b3b8-87de52f13875"}"#,
+			br#"{"actorMatrixUserId":"@actor:example.org","subjectMatrixUserId":"@subject:example.org","participantMatrixUserIds":["@actor:example.org","@subject:example.org"],"action":"send","roomId":"!direct:example.org","correlationId":"63fdb10e-640d-4494-b3b8-87de52f13875"}"#,
 		);
 		assert_eq!(
 			signature,
-			"sha256=9e38ac69948a1101c720fbdf7e26dfa2c07d2baac56385a9cc4b86ab7b82b5bd"
+			"sha256=d6969ebd4b77e8ca58fe351616ed2f386d10902d01b56fcb9bb846f4244ded20"
 		);
 	}
 
@@ -401,9 +421,11 @@ mod tests {
 		let actor = owned_user_id!("@actor:example.org");
 		let subject = owned_user_id!("@subject:example.org");
 		let room = owned_room_id!("!direct:example.org");
+		let participants = [actor.clone(), subject.clone()];
 		let payload = AuthorizationPayload {
 			actor_matrix_user_id: actor.as_ref(),
-			subject_matrix_user_id: subject.as_ref(),
+			subject_matrix_user_id: Some(subject.as_ref()),
+			participant_matrix_user_ids: &participants,
 			action: DirectAction::Send,
 			room_id: room.as_ref(),
 			correlation_id: NONCE,
