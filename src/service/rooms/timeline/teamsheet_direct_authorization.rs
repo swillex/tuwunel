@@ -215,7 +215,7 @@ async fn direct_authorization_context(
 				}))
 			},
 			| MembershipState::Join if target == pdu.sender() => {
-				Ok(room_context(&participants, pdu.sender(), DirectAction::Accept))
+				Ok(self_join_context(&participants, target.as_ref()))
 			},
 			| _ => Ok(None),
 		};
@@ -231,6 +231,15 @@ async fn direct_authorization_context(
 	};
 
 	Ok(room_context(&participants, pdu.sender(), action))
+}
+
+fn self_join_context(
+	participants: &HashSet<OwnedUserId>,
+	target: &UserId,
+) -> Option<AuthorizationContext> {
+	let mut proposed = participants.clone();
+	proposed.insert(target.to_owned());
+	room_context(&proposed, target, DirectAction::Accept)
 }
 
 fn room_context(
@@ -306,7 +315,7 @@ mod tests {
 
 	use super::{
 		AuthorizationPayload, DirectAction, hmac_signature, random_uuid_v4,
-		request_authorization, room_context,
+		request_authorization, room_context, self_join_context,
 	};
 
 	const SECRET: &str = "test-secret-with-at-least-32-characters";
@@ -353,6 +362,21 @@ mod tests {
 				DirectAction::Continue,
 			)
 			.is_none()
+		);
+	}
+
+	#[test]
+	fn a_self_join_is_authorized_against_the_complete_proposed_membership() {
+		let existing = owned_user_id!("@member:example.org");
+		let joining = owned_user_id!("@intruder:example.org");
+		let existing_participants: HashSet<OwnedUserId> = [existing].into();
+		let context = self_join_context(&existing_participants, joining.as_ref())
+			.expect("a join into an occupied room must be authorized");
+
+		assert_eq!(context.subject, Some(owned_user_id!("@member:example.org")));
+		assert_eq!(
+			context.participants,
+			vec![owned_user_id!("@intruder:example.org"), owned_user_id!("@member:example.org"),]
 		);
 	}
 
