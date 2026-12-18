@@ -4,17 +4,15 @@ use axum::extract::State;
 use ruma::{
 	MilliSecondsSinceUnixEpoch,
 	api::client::read_marker::set_read_marker,
-	events::{
-		RoomAccountDataEventType,
-		fully_read::{FullyReadEvent, FullyReadEventContent},
-		receipt::{Receipt, ReceiptEvent, ReceiptEventContent, ReceiptThread, ReceiptType},
-	},
+	events::receipt::{Receipt, ReceiptEvent, ReceiptEventContent, ReceiptThread, ReceiptType},
 };
-use tuwunel_core::{Result, utils::result::LogErr};
+use tuwunel_core::Result;
 use tuwunel_service::presence::Ping;
 
-use super::set_private_marker;
-use crate::{ClientIp, Ruma};
+use super::{
+	ensure_receipt_visible, reset_and_refresh_badge, set_fully_read, set_private_marker,
+};
+use crate::{ClientIp, RumaInline};
 
 /// # `POST /_matrix/client/r0/rooms/{roomId}/read_markers`
 ///
@@ -26,25 +24,20 @@ use crate::{ClientIp, Ruma};
 pub(crate) async fn set_read_marker_route(
 	State(services): State<crate::State>,
 	ClientIp(client): ClientIp,
-	body: Ruma<set_read_marker::v3::Request>,
+	body: RumaInline<set_read_marker::v3::Request>,
 ) -> Result<set_read_marker::v3::Response> {
 	let sender_user = body.sender_user();
 
-	if let Some(event) = &body.fully_read {
-		let fully_read_event = FullyReadEvent {
-			content: FullyReadEventContent { event_id: event.clone() },
-		};
+	if let Some(event) = &body.private_read_receipt {
+		ensure_receipt_visible(&services, &body.room_id, sender_user, event).await?;
+	}
 
-		services
-			.account_data
-			.update(
-				Some(&body.room_id),
-				sender_user,
-				RoomAccountDataEventType::FullyRead,
-				&serde_json::to_value(fully_read_event)?,
-			)
-			.await
-			.ok();
+	if let Some(event) = &body.read_receipt {
+		ensure_receipt_visible(&services, &body.room_id, sender_user, event).await?;
+	}
+
+	if let Some(event) = &body.fully_read {
+		set_fully_read(&services, &body.room_id, sender_user, event, body.allow_backward).await?;
 	}
 
 	let private_advanced = match &body.private_read_receipt {
@@ -101,22 +94,15 @@ pub(crate) async fn set_read_marker_route(
 
 	// Route through the dispatcher so per-thread counts are also cleared;
 	// `/read_markers` predates MSC3771 and carries no thread field.
-	if (private_advanced || public_advanced)
-		&& services
-			.pusher
-			.reset_notification_counts_for_thread(
-				sender_user,
-				&body.room_id,
-				&ReceiptThread::Unthreaded,
-			)
-			.await
-	{
-		services
-			.sending
-			.refresh_push_badge(sender_user)
-			.await
-			.log_err()
-			.ok();
+	if private_advanced || public_advanced {
+		reset_and_refresh_badge(
+			&services,
+			sender_user,
+			&body.room_id,
+			None,
+			&ReceiptThread::Unthreaded,
+		)
+		.await;
 	}
 
 	Ok(set_read_marker::v3::Response {})

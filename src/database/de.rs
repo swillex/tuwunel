@@ -1,3 +1,10 @@
+//! Deserialization for the database's compact record codec.
+//!
+//! Compound values are divided into records by [`crate::SEP`]. A trailing type
+//! that accepts empty input can decode a missing final field from an older,
+//! shorter tuple, while writing the extended tuple emits an additional
+//! separator before that appended field.
+
 use serde::{
 	Deserialize, de,
 	de::{DeserializeSeed, Visitor},
@@ -7,7 +14,17 @@ use tuwunel_core::{
 	utils::string,
 };
 
-/// Deserialize into T from buffer.
+/// Deserializes a value from database record bytes.
+///
+/// The result may borrow from `buf` according to `T`'s deserialization
+/// implementation. Debug builds additionally verify that decoding consumed the
+/// input, apart from one trailing record separator.
+///
+/// # Panics
+///
+/// Panics if `T` requests a Serde data-model operation unsupported by this
+/// codec. In debug builds, decoding also panics when record-layout invariants
+/// are violated or unexpected trailing bytes remain.
 #[cfg_attr(
 	unabridged,
 	tracing::instrument(
@@ -30,7 +47,12 @@ where
 	})
 }
 
-/// Deserialization state.
+/// Cursor state for decoding the compact database record format.
+///
+/// The byte position and record counters advance independently so incomplete
+/// tuple tails can be presented to inner deserializers as empty input.
+/// `next_element_seed` compares the record count with the expected sequence
+/// length when deciding whether iteration is complete.
 pub(crate) struct Deserializer<'de> {
 	buf: &'de [u8],
 	pos: usize,
@@ -38,13 +60,19 @@ pub(crate) struct Deserializer<'de> {
 	seq: usize,
 }
 
-/// Directive to ignore a record. This type can be used to skip deserialization
-/// until the next separator is found.
+/// Skips one encoded record when deserialized inside a sequence.
+///
+/// At the top level, the directive consumes all remaining records so the input
+/// finishes cleanly. It produces only the unit value represented by this
+/// marker.
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct Ignore;
 
-/// Directive to ignore all remaining records. This can be used in a sequence to
-/// ignore the rest of the sequence.
+/// Skips the current record and every record that follows it.
+///
+/// Place this directive inside a sequence to discard its remaining encoded
+/// elements. It consumes the trailing input and produces only the unit value
+/// represented by this marker.
 #[derive(Clone, Copy, Debug, Deserialize)]
 pub struct IgnoreAll;
 
@@ -333,8 +361,17 @@ impl<'a, 'de: 'a> de::Deserializer<'de> for &'a mut Deserializer<'de> {
 	}
 
 	#[cfg_attr(unabridged, tracing::instrument(level = "trace", skip_all))]
-	fn deserialize_i32<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value> {
-		unhandled!("deserialize i32 not implemented")
+	fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+		const BYTES: usize = size_of::<i32>();
+
+		let end = self.pos.saturating_add(BYTES).min(self.buf.len());
+		let bytes: ArrayVec<u8, BYTES> = self.buf[self.pos..end].try_into()?;
+		let bytes = bytes
+			.into_inner()
+			.map_err(|_| Self::Error::SerdeDe("i32 buffer underflow".into()))?;
+
+		self.inc_pos(BYTES);
+		visitor.visit_i32(i32::from_be_bytes(bytes))
 	}
 
 	#[cfg_attr(unabridged, tracing::instrument(level = "trace", skip_all))]
@@ -352,11 +389,15 @@ impl<'a, 'de: 'a> de::Deserializer<'de> for &'a mut Deserializer<'de> {
 	}
 
 	#[cfg_attr(unabridged, tracing::instrument(level = "trace", skip_all))]
-	fn deserialize_u8<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value> {
-		unhandled!(
-			"deserialize u8 not implemented; try dereferencing the Handle for [u8] access \
-			 instead"
-		)
+	fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+		let byte = self
+			.buf
+			.get(self.pos)
+			.copied()
+			.ok_or_else(|| Self::Error::SerdeDe("u8 buffer underflow".into()))?;
+
+		self.inc_pos(1);
+		visitor.visit_u8(byte)
 	}
 
 	#[cfg_attr(unabridged, tracing::instrument(level = "trace", skip_all))]
@@ -365,8 +406,17 @@ impl<'a, 'de: 'a> de::Deserializer<'de> for &'a mut Deserializer<'de> {
 	}
 
 	#[cfg_attr(unabridged, tracing::instrument(level = "trace", skip_all))]
-	fn deserialize_u32<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value> {
-		unhandled!("deserialize u32 not implemented")
+	fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+		const BYTES: usize = size_of::<u32>();
+
+		let end = self.pos.saturating_add(BYTES).min(self.buf.len());
+		let bytes: ArrayVec<u8, BYTES> = self.buf[self.pos..end].try_into()?;
+		let bytes = bytes
+			.into_inner()
+			.map_err(|_| Self::Error::SerdeDe("u32 buffer underflow".into()))?;
+
+		self.inc_pos(BYTES);
+		visitor.visit_u32(u32::from_be_bytes(bytes))
 	}
 
 	#[cfg_attr(unabridged, tracing::instrument(level = "trace", skip_all))]

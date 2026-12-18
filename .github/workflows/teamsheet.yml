@@ -1,0 +1,31 @@
+name: TeamSheet homeserver
+
+# Upstream's Main pipeline depends on its own self-hosted runner fleet.
+on:
+  pull_request:
+    branches: [teamsheet/main]
+  push:
+    branches: [teamsheet/main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Core and service tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "3"
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Install RocksDB build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev liburing-dev
+      - name: Run upstream and TeamSheet tests
+        run: cargo test --locked -p tuwunel_core -p tuwunel_service --lib --no-fail-fast

@@ -72,6 +72,9 @@ if test -n "${interop_images:-}"; then
 	while IFS='=' read -r hs image; do
 		test -n "$hs" || continue
 		docker pull -q "$image" || true
+		# A floating tag names no build, and -q hides what it resolved to.
+		echo "interop ${hs}: ${image}" \
+			"$(docker image inspect --format '{{.Id}}{{range .RepoDigests}} {{.}}{{end}}' "$image" 2>/dev/null)"
 		envs="$envs -e COMPLEMENT_BASE_IMAGE_${hs}=${image}"
 	done <<< "$interop_images"
 fi
@@ -104,7 +107,30 @@ if test "$CI_VERBOSE_ENV" = "true"; then
 	env
 fi
 
+# The outer tester container is reclaimed by name, the inner Complement
+# containers and networks by label. Complement stamps `complement_run_id` on
+# everything it creates, and the run_id token above is deterministic per runner
+# and cell, so it recomputes identically across runs and across a re-run
+# attempt. Filtering on the current token therefore reclaims exactly the debris
+# a cancelled predecessor left behind, which otherwise collides at
+# ContainerCreate and fails every test in the suite with no test-level signal,
+# and it can never touch a concurrent sibling job, whose different cell or
+# container-name prefix hashes to a different token.
+#
+# Blueprint images carry the same label and are deliberately spared: they are
+# what lets a re-run deploy in seconds rather than minutes, so dropping them
+# would make every attempt pay for a cold build.
+sweep_run_resources() {
+	local filter="label=complement_run_id=${run_id}"
+
+	docker ps -aq --filter "$filter" | xargs -r docker rm -f >/dev/null 2>&1 || true
+	docker network ls -q --filter "$filter" | xargs -r docker network rm >/dev/null 2>&1 || true
+
+	return 0
+}
+
 docker rm -f "$name" 2>/dev/null
+sweep_run_resources
 
 arg="-d $arg"
 cid=$(docker run $arg)
@@ -126,21 +152,39 @@ extract_results() {
 }
 
 metrics_archive="${results_dir}/runtime_metrics.tar.zst"
+# Metrics never decide the run. Metrics that did not reach the archive, whatever
+# the cause, keep the tester for recovery instead.
 extract_metrics() {
 	rm -f "$metrics_archive"
 	docker cp "$cid:/runtime_metrics" - 2>/dev/null \
 		| zstd > "$metrics_archive" \
-		|| rm -f "$metrics_archive"
+		|| { rm -f "$metrics_archive"; keep_tester=1; }
 }
 
 trap 'extract_output; extract_metrics; set +x; date; echo -e "\033[1;41;37mERROR\033[0m"' ERR
-trap 'docker container stop $cid; extract_output; extract_metrics' INT
+trap 'docker container stop $cid; extract_output; extract_metrics; sweep_run_resources' INT TERM
 docker logs -f "$cid"
 docker wait "$cid" 2>/dev/null
 
 extract_results
 extract_output
 extract_metrics
+
+# Everything the job keeps is out of the tester now, but the exited container
+# still holds a writable layer of 2 to 4 GB that would otherwise wait for the
+# daily sweep. A failed extraction never reaches this line, and metrics that
+# missed their archive keep the container too, in place for recovery.
+if test -z "${keep_tester:-}"; then
+	docker rm -f "$cid" >/dev/null 2>&1 || true
+else
+	echo "runtime metrics not archived; keeping tester ${cid}" >&2
+fi
+
+# Extraction is done, so the traps copy nothing more: a copy from a removed
+# tester would end the shell before a red gate prints its banner.
+trap 'set +x; date; echo -e "\033[1;41;37mERROR\033[0m"' ERR
+trap - INT TERM
+
 git diff -U0 --color --shortstat "$result_dst" | (grep "$run" || true)
 
 if test "${baseline_gate:-1}" = "1"; then

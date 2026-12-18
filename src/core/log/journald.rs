@@ -1,10 +1,16 @@
+//! Native systemd journal submission and field recording.
+//!
+//! The module routes formatted messages to the journal socket and records
+//! structured tracing fields for journal queries.
+
+#[cfg(unix)]
+use std::os::unix::net::UnixDatagram;
 use std::{
 	cell::RefCell,
 	env::args_os,
 	ffi::OsStr,
 	fmt::Debug,
 	io::{self, Write, stderr},
-	os::unix::net::UnixDatagram,
 	path::Path,
 };
 
@@ -20,6 +26,8 @@ use tracing_subscriber::{
 	registry::LookupSpan,
 };
 
+#[cfg(not(unix))]
+use self::unsupported::UnixDatagram;
 use super::is_systemd_mode;
 use crate::{
 	Config, Result,
@@ -35,6 +43,31 @@ use crate::{
 
 #[cfg(test)]
 mod tests;
+
+/// Stand-in for the journald socket on targets outside the unix family.
+///
+/// Nothing constructs it, since `enabled()` is always false without systemd.
+#[cfg(not(unix))]
+mod unsupported {
+	use std::io;
+
+	use super::implement;
+
+	pub(super) struct UnixDatagram;
+
+	#[implement(UnixDatagram)]
+	pub(super) fn unbound() -> io::Result<Self> { Err(unavailable()) }
+
+	#[implement(UnixDatagram)]
+	#[expect(clippy::unused_self)]
+	pub(super) fn send_to(&self, _payload: &[u8], _path: &str) -> io::Result<usize> {
+		Err(unavailable())
+	}
+
+	fn unavailable() -> io::Error {
+		io::Error::new(io::ErrorKind::Unsupported, "journald requires unix datagram sockets")
+	}
+}
 
 /// Encoded journal fields; a longer run spills to the heap.
 type Buffer = SmallVec<[u8; 128]>;
@@ -120,7 +153,7 @@ impl Journal {
 
 		journal
 			.send(&[])
-			.map_err(|e| err!(Config("log_journald", "{SOCKET}: {e}.")))?;
+			.map_err(|e| err!(Config("logging.journald", "{SOCKET}: {e}.")))?;
 
 		Ok(journal)
 	}
@@ -233,12 +266,19 @@ fn boundary(message: &[u8], len: usize) -> usize {
 }
 
 impl<L> Fields<L> {
+	/// Wraps a subscriber layer with optional native journal field recording.
+	///
+	/// Events always continue through the inner layer. Structured field
+	/// submission is enabled only when the supplied configuration selects the
+	/// journal.
 	pub fn new(inner: L, config: &Config) -> Self { Self { inner, submit: enabled(config) } }
 }
 
-/// Whether events are submitted to journald rather than written to the
-/// console, which journald otherwise captures at a single fixed priority.
-pub(super) fn enabled(config: &Config) -> bool { config.log_journald && is_systemd_mode() }
+/// Reports whether events are submitted directly to journald.
+///
+/// Requires `logging.journald` and systemd mode. Console output is otherwise
+/// captured by journald at a single fixed priority.
+pub(super) fn enabled(config: &Config) -> bool { config.logging.journald && is_systemd_mode() }
 
 impl<S, L> Layer<S> for Fields<L>
 where

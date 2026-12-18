@@ -22,18 +22,20 @@ use ruma::{
 	uint,
 };
 use tuwunel_core::{
-	Err, Result, err, info,
-	matrix::Event,
+	Err, Error, Result, err, info,
 	utils::{
 		TryFutureExtExt,
-		math::Expected,
+		math::{Expected, usize_from_ruma_bounded},
 		stream::{IterStream, ReadyExt, WidebandExt},
 	},
 	warn,
 };
+use tuwunel_matrix::Event;
 use tuwunel_service::Services;
 
-use crate::{ClientIp, Ruma};
+use crate::{ClientIp, Ruma, utils::sender_is_guest};
+
+const DEFAULT_LIMIT: usize = 100;
 
 /// # `POST /_matrix/client/v3/publicRooms`
 ///
@@ -48,7 +50,7 @@ pub(crate) async fn get_public_rooms_filtered_route(
 ) -> Result<get_public_rooms_filtered::v3::Response> {
 	check_server_banned(&services, body.server.as_deref())?;
 
-	let response = get_public_rooms_filtered_helper(
+	get_public_rooms_filtered_helper(
 		&services,
 		body.server.as_deref(),
 		body.limit,
@@ -56,13 +58,8 @@ pub(crate) async fn get_public_rooms_filtered_route(
 		&body.filter,
 		&body.room_network,
 	)
+	.map_err(|e| mask_remote_failure(&services, body.server.as_deref(), e))
 	.await
-	.map_err(|e| {
-		warn!(?body.server, %e, "Failed to query remote public rooms directory");
-		err!(Request(ConnectionFailed("Unable to query the remote public rooms directory.")))
-	})?;
-
-	Ok(response)
 }
 
 /// # `GET /_matrix/client/v3/publicRooms`
@@ -86,11 +83,8 @@ pub(crate) async fn get_public_rooms_route(
 		&Filter::default(),
 		&RoomNetwork::Matrix,
 	)
-	.await
-	.map_err(|e| {
-		warn!(?body.server, %e, "Failed to query remote public rooms directory");
-		err!(Request(ConnectionFailed("Unable to query the remote public rooms directory.")))
-	})?;
+	.map_err(|e| mask_remote_failure(&services, body.server.as_deref(), e))
+	.await?;
 
 	Ok(get_public_rooms::v3::Response {
 		chunk: response.chunk,
@@ -116,13 +110,7 @@ pub(crate) async fn set_room_visibility_route(
 		return Err!(Request(NotFound("Room not found")));
 	}
 
-	if services
-		.users
-		.is_deactivated(sender_user)
-		.await
-		.unwrap_or(false)
-		&& body.appservice_info.is_none()
-	{
+	if sender_is_guest(&services, &body).await {
 		return Err!(Request(Forbidden("Guests cannot publish to room directories")));
 	}
 
@@ -132,24 +120,22 @@ pub(crate) async fn set_room_visibility_route(
 
 	match &body.visibility {
 		| room::Visibility::Public => {
-			if services
-				.server
-				.config
-				.lockdown_public_room_directory
+			if services.server.config.directory.rooms.lockdown
 				&& !services.admin.user_is_admin(sender_user).await
 				&& body.appservice_info.is_none()
 			{
 				info!(
-					"Non-admin user {sender_user} tried to publish {0} to the room directory \
-					 while \"lockdown_public_room_directory\" is enabled",
-					body.room_id
+					%sender_user,
+					room_id = %body.room_id,
+					"Non-admin user tried to publish a room to the directory while \
+					 directory.rooms.lockdown is enabled"
 				);
 
 				services
 					.admin
 					.notify_loud(&format!(
 						"Non-admin user {sender_user} tried to publish {0} to the room \
-						 directory while \"lockdown_public_room_directory\" is enabled",
+						 directory while \"directory.rooms.lockdown\" is enabled",
 						body.room_id
 					))
 					.await;
@@ -158,6 +144,11 @@ pub(crate) async fn set_room_visibility_route(
 					"Publishing rooms to the room directory is not allowed",
 				)));
 			}
+
+			services
+				.antispam
+				.user_may_publish_room(sender_user, &body.room_id)
+				.await?;
 
 			// Preserve the alias the room was published under.
 			let published_alias = services
@@ -214,7 +205,12 @@ pub(crate) async fn get_room_visibility_route(
 	})
 }
 
-pub(crate) async fn get_public_rooms_filtered_helper(
+/// Lists public rooms matching the requested filter.
+///
+/// A remote server is queried when specified; otherwise the local directory is
+/// used. A local query with a zero or absent `limit` takes a page of 100, as
+/// Synapse does.
+pub async fn get_public_rooms_filtered_helper(
 	services: &Services,
 	server: Option<&ServerName>,
 	limit: Option<UInt>,
@@ -222,9 +218,7 @@ pub(crate) async fn get_public_rooms_filtered_helper(
 	filter: &Filter,
 	_network: &RoomNetwork,
 ) -> Result<get_public_rooms_filtered::v3::Response> {
-	if let Some(other_server) =
-		server.filter(|server_name| !services.globals.server_is_ours(server_name))
-	{
+	if let Some(other_server) = remote_server(services, server) {
 		let response = services
 			.federation
 			.execute(
@@ -249,8 +243,10 @@ pub(crate) async fn get_public_rooms_filtered_helper(
 		});
 	}
 
-	// Use limit or else 10, with maximum 100
-	let limit: usize = limit.map_or(10_u64, u64::from).try_into()?;
+	let limit = limit
+		.filter(|&limit| limit > uint!(0))
+		.map_or(DEFAULT_LIMIT, |limit| usize_from_ruma_bounded(limit, usize::MAX, usize::MAX));
+
 	let mut num_since: usize = 0;
 
 	if let Some(s) = &since {
@@ -281,12 +277,24 @@ pub(crate) async fn get_public_rooms_filtered_helper(
 	let search_room_id = filter
 		.generic_search_term
 		.as_deref()
-		.filter(|_| services.config.allow_public_room_search_by_id)
+		.filter(|_| {
+			services
+				.config
+				.directory
+				.rooms
+				.allow_public_search_by_id
+		})
 		.filter(|s| s.starts_with('!'))
 		.filter(|s| s.len() > 5); // require some characters to limit scope.
 
 	let meta_public_rooms = search_room_id
-		.filter(|_| services.config.allow_unlisted_room_search_by_id)
+		.filter(|_| {
+			services
+				.config
+				.directory
+				.rooms
+				.allow_unlisted_search_by_id
+		})
 		.map(|prefix| services.metadata.public_ids_prefix(prefix))
 		.into_iter()
 		.stream()
@@ -308,25 +316,32 @@ pub(crate) async fn get_public_rooms_filtered_helper(
 			}
 
 			if let Some(query) = search_room_id
-				&& chunk.room_id.as_str().contains(query) {
-					return Some(chunk);
-				}
+				&& chunk.room_id.as_str().contains(query)
+			{
+				return Some(chunk);
+			}
 
 			if let Some(query) = search_term.as_deref() {
 				if let Some(name) = &chunk.name
-					&& name.as_str().to_lowercase().contains(query) {
-						return Some(chunk);
-					}
+					&& name.as_str().to_lowercase().contains(query)
+				{
+					return Some(chunk);
+				}
 
 				if let Some(topic) = &chunk.topic
-					&& topic.to_lowercase().contains(query) {
-						return Some(chunk);
-					}
+					&& topic.to_lowercase().contains(query)
+				{
+					return Some(chunk);
+				}
 
 				if let Some(canonical_alias) = &chunk.canonical_alias
-					&& canonical_alias.as_str().to_lowercase().contains(query) {
-						return Some(chunk);
-					}
+					&& canonical_alias
+						.as_str()
+						.to_lowercase()
+						.contains(query)
+				{
+					return Some(chunk);
+				}
 
 				return None;
 			}
@@ -350,14 +365,12 @@ pub(crate) async fn get_public_rooms_filtered_helper(
 		.take(limit)
 		.collect();
 
-	let prev_batch = num_since
-		.ne(&0)
-		.then_some(format!("p{num_since}"));
+	let prev_batch = num_since.ne(&0).then(|| format!("p{num_since}"));
 
 	let next_batch = chunk
 		.len()
 		.ge(&limit)
-		.then_some(format!("n{}", num_since.expected_add(limit)));
+		.then(|| format!("n{}", num_since.expected_add(limit)));
 
 	Ok(get_public_rooms_filtered::v3::Response {
 		chunk,
@@ -367,13 +380,24 @@ pub(crate) async fn get_public_rooms_filtered_helper(
 	})
 }
 
-/// Check whether the user can publish to the room directory via power levels of
-/// room history visibility event or room creator
+/// Checks whether a user may change the room's listing in the room directory.
+///
+/// The user must be joined to the room and hold the power to send its history
+/// visibility event; where the power levels cannot be read, only the room's
+/// creator may.
 async fn user_can_publish_room(
 	services: &Services,
 	user_id: &UserId,
 	room_id: &RoomId,
 ) -> Result<bool> {
+	if !services
+		.state_cache
+		.try_is_joined(user_id, room_id)
+		.await?
+	{
+		return Ok(false);
+	}
+
 	match services
 		.state_accessor
 		.get_power_levels(room_id)
@@ -442,7 +466,7 @@ async fn public_rooms_chunk(services: &Services, room_id: OwnedRoomId) -> Public
 		join5(avatar_url, canonical_alias, guest_can_join, join_rule, name),
 		join4(num_joined_members, room_type, topic, world_readable),
 	)
-	.boxed()
+	.boxed() // size firewall
 	.await;
 
 	PublicRoomsChunk {
@@ -495,7 +519,9 @@ fn check_server_banned(services: &Services, server: Option<&ServerName>) -> Resu
 
 	if services
 		.config
-		.forbidden_remote_room_directory_server_names
+		.directory
+		.rooms
+		.forbidden_remote_server_names
 		.is_match(server.host())
 		|| services
 			.config
@@ -505,4 +531,32 @@ fn check_server_banned(services: &Services, server: Option<&ServerName>) -> Resu
 	}
 
 	Ok(())
+}
+
+/// Masks a remote directory failure behind a generic gateway error.
+///
+/// The remote chooses its own error, so forwarding one verbatim lets a third
+/// party pick what our client sees. A query served locally contacts nobody, so
+/// its error is returned unchanged rather than relabelled as an upstream
+/// failure.
+fn mask_remote_failure(services: &Services, server: Option<&ServerName>, error: Error) -> Error {
+	let Some(server) = remote_server(services, server) else {
+		return error;
+	};
+
+	warn!(%server, %error, "Failed to query remote public rooms directory");
+
+	err!(Request(ConnectionFailed("Unable to query the remote public rooms directory.")))
+}
+
+/// The server a directory query is routed to, when that server is not us.
+///
+/// Routing the query and masking its failure both read this, so the set of
+/// requests that reach a third party cannot drift from the set whose errors are
+/// masked.
+fn remote_server<'a>(
+	services: &Services,
+	server: Option<&'a ServerName>,
+) -> Option<&'a ServerName> {
+	server.filter(|server| !services.globals.server_is_ours(server))
 }

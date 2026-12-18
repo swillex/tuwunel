@@ -5,9 +5,9 @@ FROM input AS source
 ADD --link . /usr/src/tuwunel
 
 
-# source-rust: the compile-relevant subset of source. The cargo build stages
-# copy from this allowlist so commits touching only docs, workflows, or other
-# non-build files keep their cache keys and do not rebuild the workspace.
+# source-rust: the source subset needed to build and test the workspace. Cargo
+# stages copy from this allowlist so commits touching only docs, workflows, or
+# other non-build files keep their cache keys and do not rebuild the workspace.
 FROM scratch AS source-rust
 
 WORKDIR /usr/src/tuwunel
@@ -18,6 +18,10 @@ COPY --link --from=source /usr/src/tuwunel/clippy.toml clippy.toml
 COPY --link --from=source /usr/src/tuwunel/rust-toolchain.toml rust-toolchain.toml
 COPY --link --from=source /usr/src/tuwunel/tuwunel-example.toml tuwunel-example.toml
 COPY --link --from=source /usr/src/tuwunel/src src
+COPY --link --from=source \
+	/usr/src/tuwunel/nix/pkgs/complement/certificate.crt \
+	/usr/src/tuwunel/nix/pkgs/complement/private_key.key \
+	nix/pkgs/complement/
 
 
 FROM input AS ingredients
@@ -83,10 +87,13 @@ RUN \
         cargo chef prepare \
             --recipe-path recipe.json
 
-    #TODO: derive from `cargo tree -f {r} -p rust-librocksdb-sys`
-    echo "https://github.com/matrix-construct/rust-rocksdb" > rocksdb.url
+    rocksdb_pkgid="$(rustup run ${rust_toolchain} cargo pkgid --locked -p rust-librocksdb-sys)"
+    rocksdb_url="${rocksdb_pkgid#git+}"
+    rocksdb_rev="${rocksdb_pkgid##*rev=}"
+    echo "${rocksdb_url%%[?]*}" > rocksdb.url
+    echo "${rocksdb_rev%%#*}" > rocksdb.rev
 
-    sha1sum recipe.json rocksdb.url
+    sha1sum recipe.json rocksdb.url rocksdb.rev
 EOF
 
 
@@ -95,3 +102,4 @@ FROM scratch AS recipe
 WORKDIR /
 COPY --link --from=preparing /usr/src/tuwunel/recipe.json .
 COPY --link --from=preparing /usr/src/tuwunel/rocksdb.url .
+COPY --link --from=preparing /usr/src/tuwunel/rocksdb.rev .

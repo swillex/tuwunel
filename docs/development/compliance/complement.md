@@ -1,19 +1,19 @@
 # Tuwunel Complement Test Results
 
-Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix homeserver acceptance suite. Raw results are committed to `tests/complement/results.jsonl`; full server and test logs to `tests/complement/logs.jsonl`.
+Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix homeserver acceptance suite. Raw results are committed to `tests/complement/results.jsonl`; full server and test logs remain local or CI-run artifacts.
 
 ## Counts
 
-- Test groups: 205. Passing: **82.0%**
-  - ✅ `pass`: 168
-  - 🟨 `some`: 17
-  - ❌ `fail`: 18
-  - ⬛ `skip`: 2
+- Test groups: 229. Passing: **86.9%**
+  - ✅ `pass`: 199
+  - 🟨 `some`: 9
+  - 🟥 `fail`: 21
+  - ⬛ `skip`: 0
 
-- Subtests: 587. Passing: **77.9%**
-  - ✅ `pass`: 457
-  - ❌ `fail`: 117
-  - ⬛ `skip`: 13
+- Subtests: 637. Passing: **84.0%**
+  - ✅ `pass`: 535
+  - 🟥 `fail`: 94
+  - ⬛ `skip`: 8
 
 ## All Top-Level Tests
 
@@ -26,7 +26,7 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | ✅ | 6/0/0 | `AsyncUpload` |
 | ✅ | – | `AvatarUrlUpdate` |
 | ✅ | – | `BannedUserCannotSendJoin` |
-| ⬛ | – | `CanRegisterAdmin` |
+| ✅ | – | `CanRegisterAdmin` |
 | ✅ | – | `CannotKickLeftUser` |
 | ✅ | – | `CannotKickNonPresentUser` |
 | ✅ | 6/0/0 | `CannotSendKnockViaSendKnockInMSC3787Room` |
@@ -41,24 +41,24 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | ✅ | – | `Content` |
 | ✅ | – | `ContentCSAPIMediaV1` |
 | ✅ | – | `ContentMediaV1` |
-| ❌ | – | `CorruptedAuthChain` |
+| 🟥 | – | `CorruptedAuthChain` |
 | ✅ | – | `CumulativeJoinLeaveJoinSync` |
 | ✅ | 4/0/0 | `DeactivateAccount` |
-| 🟨 | 6/7/1 | `DelayedEvents` |
+| ✅ | 24/0/1 | `DelayedEvents` |
 | ✅ | 1/0/0 | `DeletingDeviceRemovesDeviceLocalNotificationSettings` |
 | ✅ | – | `DemotingUsersViaUsersDefault` |
 | 🟨 | 8/2/0 | `DeviceListUpdates` |
 | ✅ | 2/0/0 | `DeviceListsUpdateOverFederation` |
-| ❌ | – | `DeviceListsUpdateOverFederationOnRoomJoin` |
+| 🟥 | – | `DeviceListsUpdateOverFederationOnRoomJoin` |
 | ✅ | 7/0/0 | `DeviceManagement` |
 | ✅ | – | `DisplayNameUpdate` |
 | ✅ | 3/0/0 | `E2EKeyBackupReplaceRoomKeyRules` |
 | ✅ | 3/0/0 | `Event` |
 | ✅ | 2/0/0 | `EventAuth` |
-| ❌ | – | `EventRelationships` |
+| 🟥 | – | `EventRelationships` |
 | ✅ | – | `FederatedClientSpaces` |
-| ❌ | – | `FederatedEventRelationships` |
-| 🟨 | 1/1/0 | `FederationKeyUploadQuery` |
+| 🟥 | – | `FederatedEventRelationships` |
+| ✅ | 2/0/0 | `FederationKeyUploadQuery` |
 | ✅ | – | `FederationRedactSendsWithoutEvent` |
 | ✅ | – | `FederationRejectInvite` |
 | ✅ | 10/0/0 | `FederationRoomsInvite` |
@@ -73,17 +73,24 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | ✅ | – | `FetchHistoricalSharedEvent` |
 | ✅ | – | `FetchMessagesFromNonExistentRoom` |
 | ✅ | – | `Filter` |
-| ❌ | – | `FilterMessagesByRelType` |
+| 🟥 | – | `FilterMessagesByRelType` |
+| ✅ | – | `ForwardExtremityPrune` |
+| ✅ | – | `GapFillingAuthorizedStateEvent` |
+| ✅ | – | `GapFillingDeepChain` |
+| ✅ | – | `GapFillingDroppedStateEventDependents` |
+| ✅ | – | `GapFillingForkResolution` |
+| ✅ | 2/0/0 | `GapFillingManufacturedGapSoftFail` |
+| ✅ | 2/0/0 | `GapFillingUnauthorizedStateEvent` |
 | ✅ | – | `GappedSyncLeaveSection` |
 | ✅ | 3/0/0 | `GetFilteredRoomMembers` |
 | ✅ | – | `GetMissingEventsGapFilling` |
 | ✅ | – | `GetRoomMembers` |
-| ❌ | – | `GetRoomMembersAtPoint` |
-| ❌ | 0/4/0 | `InboundCanReturnMissingEvents` |
+| ✅ | – | `GetRoomMembersAtPoint` |
+| ✅ | 4/0/0 | `InboundCanReturnMissingEvents` |
 | ✅ | – | `InboundFederationKeys` |
 | ✅ | 2/0/0 | `InboundFederationProfile` |
-| ❌ | – | `InboundFederationRejectsEventsWithRejectedAuthEvents` |
-| 🟨 | 3/8/0 | `InviteFiltering` |
+| 🟥 | – | `InboundFederationRejectsEventsWithRejectedAuthEvents` |
+| ✅ | 11/0/0 | `InviteFiltering` |
 | ✅ | – | `InviteFromIgnoredUsersDoesNotAppearInSync` |
 | ✅ | – | `IsDirectFlagFederation` |
 | ✅ | – | `IsDirectFlagLocal` |
@@ -104,13 +111,21 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | ✅ | 25/0/0 | `KnockingInMSC3787Room` |
 | ✅ | – | `LeakyTyping` |
 | ✅ | – | `LeaveEventInviteRejection` |
-| ❌ | – | `LeaveEventVisibility` |
-| 🟨 | 2/3/0 | `LeftRoomFixture` |
+| ✅ | – | `LeaveEventVisibility` |
+| ✅ | 5/0/0 | `LeftRoomFixture` |
 | ✅ | 2/0/0 | `LocalPngThumbnail` |
 | ✅ | 8/0/0 | `Login` |
 | ✅ | 4/0/0 | `Logout` |
-| ❌ | – | `MSC3757OwnedState` |
+| 🟥 | – | `MSC3389RedactionPreservesPlainRelation` |
+| 🟥 | – | `MSC3389RedactionPreservesRelation` |
+| ✅ | – | `MSC3389RedactionStripsRelationInOlderVersions` |
+| 🟥 | – | `MSC3757OwnedState` |
 | ✅ | – | `MSC3967` |
+| 🟥 | – | `MSC4242JoinLeaveRejoinPublicRoom` |
+| 🟥 | – | `MSC4242JoinPublicRoomWithRejectedStateDAGEvents` |
+| 🟥 | – | `MSC4242RejectionCascadesOnRejoin` |
+| 🟥 | – | `MSC4242RejoinMergesOldAndNewStateDAGBranches` |
+| ✅ | 6/0/0 | `MSC4284PolicyServer` |
 | ✅ | 11/0/0 | `MSC4289PrivilegedRoomCreators` |
 | ✅ | – | `MSC4289PrivilegedRoomCreators_Additional` |
 | ✅ | – | `MSC4289PrivilegedRoomCreators_AdditionalCreatorsAndInvited` |
@@ -124,41 +139,48 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | ✅ | – | `MSC4291RoomIDAsHashOfCreateEvent_UpgradedRooms` |
 | ✅ | – | `MSC4297StateResolutionV2_1_includes_conflicted_subgraph` |
 | ✅ | – | `MSC4297StateResolutionV2_1_starts_from_empty_set` |
-| ❌ | 0/2/0 | `MSC4308ThreadSubscriptionsSlidingSync` |
-| ✅ | – | `MSC4311FullCreateEventOnStrippedState` |
+| 🟥 | 0/2/0 | `MSC4308ThreadSubscriptionsSlidingSync` |
+| ✅ | 3/0/0 | `MSC4311FullEventsOnStrippedStateFederation` |
+| ✅ | 2/0/0 | `MSC4311RejectInvalidStrippedStateFederation` |
+| ✅ | 5/0/0 | `MSC4311StrippedStateClientAPI` |
+| ✅ | – | `MSC4354ErasedSenderStickyEventsStayHome` |
+| ✅ | 2/0/0 | `MSC4354OldStickyEventsOverFederation` |
+| ✅ | – | `MSC4354SoftFailedStickyEventPromoted` |
+| ✅ | 2/0/0 | `MSC4354StickyEventsReachJoiningServer` |
+| 🟥 | 0/6/0 | `MSC4429ProfileUpdates` |
 | ✅ | – | `MediaConfig` |
 | ✅ | 25/0/0 | `MediaFilenames` |
 | ✅ | 4/0/0 | `MediaWithoutFileName` |
 | ✅ | 4/0/0 | `MediaWithoutFileNameCSMediaV1` |
 | 🟨 | 3/2/0 | `MembersLocal` |
-| ❌ | – | `MembershipOnEvents` |
+| 🟥 | – | `MembershipOnEvents` |
 | 🟨 | 3/2/0 | `MessagesOverFederation` |
 | ✅ | – | `NetworkPartitionOrdering` |
 | ✅ | – | `NotPresentUserCannotBanOthers` |
 | ✅ | – | `OlderLeftRoomsNotInLeaveSection` |
-| ❌ | – | `OutboundFederationEventSizeGetMissingEvents` |
-| ❌ | – | `OutboundFederationIgnoresMissingEventWithBadJSONForRoomVersion6` |
+| 🟥 | – | `OutboundFederationEventSizeGetMissingEvents` |
+| 🟥 | – | `OutboundFederationIgnoresMissingEventWithBadJSONForRoomVersion6` |
 | ✅ | 1/0/0 | `OutboundFederationProfile` |
 | ✅ | – | `OutboundFederationSend` |
-| ❌ | 0/58/7 | `PartialStateJoin` |
+| 🟥 | 0/59/6 | `PartialStateJoin` |
 | ✅ | 1/0/0 | `PollsLocalPushRules` |
 | ✅ | 3/0/0 | `PowerLevels` |
-| 🟨 | 4/1/0 | `Presence` |
+| ✅ | 5/0/0 | `Presence` |
 | ✅ | – | `PresenceSyncDifferentRooms` |
 | ✅ | 2/0/0 | `ProfileAvatarURL` |
 | ✅ | 2/0/0 | `ProfileDisplayName` |
 | ✅ | 9/0/0 | `PublicRooms` |
 | ✅ | – | `PushRuleCacheHealth` |
-| 🟨 | 3/2/0 | `PushRuleRoomUpgrade` |
+| ✅ | 5/0/0 | `PushRuleRoomUpgrade` |
 | ✅ | 5/0/0 | `PushSync` |
 | ✅ | 1/0/0 | `Redact` |
-| ✅ | 19/0/4 | `Registration` |
+| 🟨 | 22/2/0 | `Registration` |
 | ✅ | – | `Relations` |
 | ✅ | – | `RelationsPagination` |
 | ✅ | – | `RelationsPaginationSync` |
 | ✅ | – | `RemoteAliasRequestsUnderstandUnicode` |
 | ✅ | 2/0/0 | `RemotePngThumbnail` |
-| ❌ | 0/2/0 | `RemotePresence` |
+| 🟥 | 0/2/0 | `RemotePresence` |
 | ✅ | – | `RemoteTyping` |
 | ✅ | 4/0/0 | `RemovingAccountData` |
 | ✅ | 1/0/0 | `RequestEncodingFails` |
@@ -175,9 +197,9 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | ✅ | 5/0/0 | `RoomAlias` |
 | ✅ | 10/0/0 | `RoomCanonicalAlias` |
 | ✅ | 15/0/0 | `RoomCreate` |
-| 🟨 | 4/2/0 | `RoomCreationReportsEventsToMyself` |
-| 🟨 | 7/2/0 | `RoomDeleteAlias` |
-| 🟨 | 6/2/0 | `RoomForget` |
+| ✅ | 6/0/0 | `RoomCreationReportsEventsToMyself` |
+| ✅ | 9/0/0 | `RoomDeleteAlias` |
+| ✅ | 8/0/0 | `RoomForget` |
 | ✅ | – | `RoomImageRoundtrip` |
 | ✅ | 10/0/0 | `RoomMembers` |
 | ✅ | – | `RoomMessagesLazyLoading` |
@@ -195,7 +217,9 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | ✅ | – | `SendJoinPartialStateResponse` |
 | ✅ | – | `SendMessageWithTxn` |
 | ✅ | – | `ServerCapabilities` |
-| ⬛ | – | `ServerNotices` |
+| ✅ | 8/0/0 | `ServerNotices` |
+| ✅ | – | `SharedHistoryAfterLeaving` |
+| ✅ | – | `StateDedupRequiresJoinedSender` |
 | 🟨 | 10/3/0 | `Sync` |
 | ✅ | 2/0/0 | `SyncFilter` |
 | ✅ | 3/0/0 | `SyncLeaveSection` |
@@ -203,12 +227,12 @@ Tuwunel runs the [Complement](https://github.com/matrix-org/complement) Matrix h
 | ✅ | 2/0/0 | `SyncTimelineGap` |
 | ✅ | – | `TentativeEventualJoiningAfterRejecting` |
 | 🟨 | 1/7/0 | `ThreadSubscriptions` |
-| ❌ | – | `ThreadedReceipts` |
+| 🟥 | – | `ThreadedReceipts` |
 | ✅ | – | `ThreadsEndpoint` |
 | ✅ | – | `ToDeviceMessages` |
 | ✅ | 1/0/0 | `ToDeviceMessagesOverFederation` |
 | ✅ | – | `TxnIdWithRefreshToken` |
-| ❌ | – | `TxnIdempotency` |
+| ✅ | – | `TxnIdempotency` |
 | ✅ | – | `TxnIdempotencyScopedToDevice` |
 | ✅ | – | `TxnInEvent` |
 | ✅ | – | `TxnScopeOnLocalEcho` |

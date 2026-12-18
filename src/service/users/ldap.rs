@@ -3,11 +3,12 @@
 use std::{collections::HashMap, time::Duration};
 
 use ldap3::{
-	LdapConnAsync, LdapConnSettings, Scope, SearchEntry, SearchOptions, dn_escape, ldap_escape,
+	Ldap, LdapConnAsync, LdapConnSettings, Scope, SearchEntry, SearchOptions, dn_escape,
+	ldap_escape,
 };
 use ruma::UserId;
-use tokio::fs::read as read_file;
-use tuwunel_core::{Result, debug, err, error, implement, result::LogErr, trace};
+use tokio::{fs::read as read_file, task::JoinHandle};
+use tuwunel_core::{Result, debug, defer, err, error, implement, result::LogErr, trace};
 
 /// Cap LDAP connection setup so a hung directory cannot pin a login attempt.
 const CONN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -25,33 +26,11 @@ pub async fn search_ldap(&self, user_id: &UserId) -> Result<Vec<(String, bool)>>
 	let localpart = user_id.localpart().to_owned();
 	let lowercased_localpart = localpart.to_lowercase();
 
-	let config = &self.services.server.config.ldap;
-	let uri = config
-		.uri
-		.as_ref()
-		.ok_or_else(|| err!(Ldap(error!("LDAP URI is not configured."))))?;
+	let config = &self.services.config.ldap;
 
-	if uri.scheme().starts_with("ldaps") {
-		self.services.globals.init_rustls_provider()?;
-	}
-
-	debug!(?uri, "LDAP creating connection...");
-	let (conn, mut ldap) = LdapConnAsync::with_settings(
-		LdapConnSettings::new().set_conn_timeout(CONN_TIMEOUT),
-		uri.as_str(),
-	)
-	.await
-	.map_err(|e| {
-		error!(?user_id, %e, "LDAP connection setup error");
-		err!(Ldap("LDAP connection failed"))
-	})?;
-
-	let driver = self.services.server.runtime().spawn(async move {
-		match conn.drive().await {
-			| Err(e) => error!("LDAP connection error: {e}"),
-			| Ok(()) => debug!("LDAP connection completed."),
-		}
-	});
+	let (driver, mut ldap) = self.ldap_connect(user_id.as_str()).await?;
+	let abort = driver.abort_handle();
+	defer! {{ abort.abort(); }};
 
 	match (&config.bind_dn, &config.bind_password_file) {
 		| (Some(bind_dn), Some(bind_password_file)) => {
@@ -68,7 +47,7 @@ pub async fn search_ldap(&self, user_id: &UserId) -> Result<Vec<(String, bool)>>
 		| (..) => {},
 	}
 
-	let attr = [&config.uid_attribute, &config.name_attribute];
+	let attr = [&config.uid_attribute];
 
 	let escaped_localpart = ldap_escape(&lowercased_localpart);
 
@@ -96,9 +75,9 @@ pub async fn search_ldap(&self, user_id: &UserId) -> Result<Vec<(String, bool)>>
 			search_entry
 				.attrs
 				.get(&config.uid_attribute)
-				.into_iter()
-				.chain(search_entry.attrs.get(&config.name_attribute))
-				.any(|ids| ids.contains(&localpart) || ids.contains(&lowercased_localpart))
+				.is_some_and(|ids| {
+					ids.contains(&localpart) || ids.contains(&lowercased_localpart)
+				})
 				.then_some((search_entry.dn, false))
 		})
 		.collect();
@@ -132,9 +111,9 @@ pub async fn search_ldap(&self, user_id: &UserId) -> Result<Vec<(String, bool)>>
 			search_entry
 				.attrs
 				.get(&config.uid_attribute)
-				.into_iter()
-				.chain(search_entry.attrs.get(&config.name_attribute))
-				.any(|ids| ids.contains(&localpart) || ids.contains(&lowercased_localpart))
+				.is_some_and(|ids| {
+					ids.contains(&localpart) || ids.contains(&lowercased_localpart)
+				})
 				.then_some((search_entry.dn, true))
 		}));
 	}
@@ -158,33 +137,9 @@ pub async fn auth_ldap(&self, user_dn: &str, password: &str) -> Result {
 		)))));
 	}
 
-	let config = &self.services.server.config.ldap;
-	let uri = config
-		.uri
-		.as_ref()
-		.ok_or_else(|| err!(Ldap(error!("LDAP URI is not configured."))))?;
-
-	if uri.scheme().starts_with("ldaps") {
-		self.services.globals.init_rustls_provider()?;
-	}
-
-	debug!(?uri, "LDAP creating connection...");
-	let (conn, mut ldap) = LdapConnAsync::with_settings(
-		LdapConnSettings::new().set_conn_timeout(CONN_TIMEOUT),
-		uri.as_str(),
-	)
-	.await
-	.map_err(|e| {
-		error!(?user_dn, %e, "LDAP connection setup error");
-		err!(Ldap("LDAP connection failed"))
-	})?;
-
-	let driver = self.services.server.runtime().spawn(async move {
-		match conn.drive().await {
-			| Err(e) => error!("LDAP connection error: {e}"),
-			| Ok(()) => debug!("LDAP connection completed."),
-		}
-	});
+	let (driver, mut ldap) = self.ldap_connect(user_dn).await?;
+	let abort = driver.abort_handle();
+	defer! {{ abort.abort(); }};
 
 	ldap.simple_bind(user_dn, password)
 		.await
@@ -202,6 +157,48 @@ pub async fn auth_ldap(&self, user_dn: &str, password: &str) -> Result {
 	driver.await.log_err().ok();
 
 	Ok(())
+}
+
+#[implement(super::Service)]
+async fn ldap_connect(&self, principal: &str) -> Result<(JoinHandle<()>, Ldap)> {
+	let uri = self
+		.services
+		.config
+		.ldap
+		.uri
+		.as_ref()
+		.ok_or_else(|| err!(Ldap(error!("LDAP URI is not configured."))))?;
+
+	if uri.scheme().starts_with("ldaps") {
+		self.services.globals.init_rustls_provider()?;
+	}
+
+	let settings = LdapConnSettings::new()
+		.set_conn_timeout(CONN_TIMEOUT)
+		.set_no_tls_verify(
+			self.services
+				.config
+				.network
+				.http
+				.allow_invalid_tls_certificates,
+		);
+
+	debug!(?uri, "LDAP creating connection...");
+	let (conn, ldap) = LdapConnAsync::from_url_with_settings(settings, uri)
+		.await
+		.map_err(|e| {
+			error!(?principal, %e, "LDAP connection setup error");
+			err!(Ldap("LDAP connection failed"))
+		})?;
+
+	let driver = self.services.server.runtime().spawn(async move {
+		match conn.drive().await {
+			| Err(e) => error!("LDAP connection error: {e}"),
+			| Ok(()) => debug!("LDAP connection completed."),
+		}
+	});
+
+	Ok((driver, ldap))
 }
 
 /// Builds the user bind DN by substituting the escaped localpart into the
