@@ -1,3 +1,10 @@
+//! Provides shared runtime foundations for Tuwunel.
+//!
+//! The crate centralizes configuration, errors, logging, metrics,
+//! server lifecycle state, and reusable utilities. Higher-level
+//! workspace crates build on these APIs.
+#![deny(missing_docs)]
+
 pub mod alloc;
 pub mod config;
 pub mod debug;
@@ -24,23 +31,34 @@ pub use ::tracing;
 pub use config::Config;
 pub use error::Error;
 pub use info::{rustc_flags_capture, version, version::version};
-pub use matrix::{Event, EventTypeExt, Pdu, PduCount, PduEvent, PduId, RoomVersion, pdu};
-pub use server::Server;
-pub use utils::{async_noinline, ctor, dtor, implement, result, result::Result};
+pub use server::{Progress, Server};
+pub use utils::{boxed, ctor, dtor, implement, result, result::Result};
 
 pub use crate as tuwunel_core;
 
 rustc_flags_capture! {}
 
 #[cfg(any(not(tuwunel_mods), not(feature = "tuwunel_mods")))]
+/// Provides inert dynamic-module hooks when module loading is unavailable.
+///
+/// The fallback keeps call sites portable across builds with and without the
+/// dynamic module feature. Its exported macros intentionally perform no work.
 pub mod mods {
 	use log as _;
 
 	#[macro_export]
+	/// Defines an empty module-constructor hook.
+	///
+	/// Builds without dynamic module support can keep the same `mod_ctor!`
+	/// invocation as enabled builds. Invoking it emits no constructor.
 	macro_rules! mod_ctor {
 		() => {};
 	}
 	#[macro_export]
+	/// Defines an empty module-destructor hook.
+	///
+	/// Builds without dynamic module support can keep the same `mod_dtor!`
+	/// invocation as enabled builds. Invoking it emits no destructor.
 	macro_rules! mod_dtor {
 		() => {};
 	}

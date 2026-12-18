@@ -25,10 +25,11 @@ pub(crate) struct ColCache {
 	pub(crate) participants: Vec<&'static str>,
 }
 
-/// Some components are constructed prior to opening the database and must
-/// outlive the database. These can also be shared between database instances
-/// though at the time of this comment we only open one database per process.
-/// These assets are housed in the shared Context.
+/// Holds shared resources that must outlive an opened database.
+///
+/// The worker pool, caches, server handle, and RocksDB environment are prepared
+/// before the database opens. Keeping them in one shared context gives every
+/// engine component a common owner for those resources.
 pub(crate) struct Context {
 	pub(crate) pool: Arc<Pool>,
 
@@ -55,12 +56,14 @@ pub(crate) const SHARED_POOL: &str = "Shared";
 impl Context {
 	pub(crate) fn new(server: &Arc<Server>) -> Result<Arc<Self>> {
 		let config = &server.config;
-		let cache_capacity_bytes = config.db_cache_capacity_mb * 1024.0 * 1024.0;
+		let cache_capacity_bytes = config.rocksdb.cache_capacity_mb * 1024.0 * 1024.0;
 
-		let col_shard_bits = 7;
+		let col_cache_shards: i32 = 128;
+		let col_shard_bits = col_cache_shards.ilog2().try_into()?;
 		let col_cache_capacity_bytes = usize_from_f64(cache_capacity_bytes * 0.50)?;
 
-		let row_shard_bits = 7;
+		let row_cache_shards: i32 = 128;
+		let row_shard_bits = row_cache_shards.ilog2().try_into()?;
 		let row_cache_capacity_bytes = usize_from_f64(cache_capacity_bytes * 0.50)?;
 
 		let mut row_cache_opts = LruCacheOptions::default();

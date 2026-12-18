@@ -1,8 +1,8 @@
 use std::{
 	collections::HashSet,
 	ffi::{OsStr, OsString},
-	fs::{self},
-	path::PathBuf,
+	io,
+	path::{Path, PathBuf},
 	sync::Arc,
 	time::Instant,
 };
@@ -14,12 +14,20 @@ use tuwunel_core::{
 	utils::{ReadyExt, stream::TryIgnore},
 	warn,
 };
+use tuwunel_database::{Database, Map};
 
-use crate::Services;
+use crate::{Services, integrity::media_files::listing};
+
+struct MediaStorage<'a> {
+	database: &'a Arc<Database>,
+	mediaid_file: &'a Arc<Map>,
+	mediaid_user: &'a Arc<Map>,
+}
 
 /// Migrates a media directory from legacy base64 file names to sha2 file names.
-/// All errors are fatal. Upon success the database is keyed to not perform this
-/// again.
+///
+/// All errors are fatal. The caller stamps the database only once this
+/// succeeds, so a pass that fails runs again on the next boot.
 pub(crate) async fn migrate_sha256_media(services: &Services) -> Result {
 	let db = &services.db;
 	let config = &services.server.config;
@@ -44,13 +52,12 @@ pub(crate) async fn migrate_sha256_media(services: &Services) -> Result {
 	for (old_path, path) in changes {
 		if old_path.exists() {
 			tokio::fs::rename(&old_path, &path).await?;
-			if config.media_compat_file_link {
-				tokio::fs::symlink(&path, &old_path).await?;
+			if config.media.compat_file_link {
+				symlink_file(&path, &old_path).await?;
 			}
 		}
 	}
 
-	db["global"].insert(b"feat_sha256_media", []);
 	info!("Finished applying sha256_media");
 	Ok(())
 }
@@ -68,21 +75,22 @@ pub(crate) async fn checkup_sha256_media(services: &Services) -> Result {
 	let config = &services.server.config;
 	let mediaid_file = &db["mediaid_file"];
 	let mediaid_user = &db["mediaid_user"];
-	let dbs = (mediaid_file, mediaid_user);
+	let storage = MediaStorage { database: db, mediaid_file, mediaid_user };
 	let timer = Instant::now();
 
 	let dir = media.get_media_dir();
-	let files: HashSet<OsString> = fs::read_dir(dir)
+	let files: HashSet<OsString> = listing(&dir)
 		.inspect_err(inspect_debug_log)
 		.into_iter()
 		.flatten()
-		.filter_map(|ent| ent.map_or(None, |ent| Some(ent.path().into_os_string())))
+		.filter_map(Result::ok)
 		.collect();
 
 	for key in media.db.get_all_media_keys().await {
 		let new_path = media.get_media_path_sha256(&key).into_os_string();
 		let old_path = media.get_media_path_b64(&key).into_os_string();
-		if let Err(e) = handle_media_check(&dbs, config, &files, &key, &new_path, &old_path).await
+		if let Err(e) =
+			handle_media_check(&storage, config, &files, &key, &new_path, &old_path).await
 		{
 			error!(
 				media_id = ?encode_key(&key), ?new_path, ?old_path,
@@ -100,7 +108,7 @@ pub(crate) async fn checkup_sha256_media(services: &Services) -> Result {
 }
 
 async fn handle_media_check(
-	dbs: &(&Arc<tuwunel_database::Map>, &Arc<tuwunel_database::Map>),
+	storage: &MediaStorage<'_>,
 	config: &Config,
 	files: &HashSet<OsString>,
 	key: &[u8],
@@ -108,8 +116,6 @@ async fn handle_media_check(
 	old_path: &OsStr,
 ) -> Result {
 	use crate::media::encode_key;
-
-	let (mediaid_file, mediaid_user) = dbs;
 
 	let new_exists = files.contains(new_path);
 	let old_exists = files.contains(old_path);
@@ -119,26 +125,29 @@ async fn handle_media_check(
 			.is_ok_and(|md| md.is_symlink())
 	};
 
-	if config.prune_missing_media && !old_exists && !new_exists {
+	if config.media.prune_missing && !old_exists && !new_exists {
 		error!(
 			media_id = ?encode_key(key), ?new_path, ?old_path,
 			"Media is missing at all paths. Removing from database..."
 		);
 
-		mediaid_file.remove(key);
-		mediaid_user.remove(key);
+		let mut txn = storage.database.txn();
+
+		txn.del_raw(storage.mediaid_file, key);
+		txn.del_raw(storage.mediaid_user, key);
+		txn.execute();
 	}
 
-	if config.media_compat_file_link && !old_exists && new_exists {
+	if config.media.compat_file_link && !old_exists && new_exists {
 		debug_warn!(
 			media_id = ?encode_key(key), ?new_path, ?old_path,
 			"Media found but missing legacy link. Fixing..."
 		);
 
-		tokio::fs::symlink(&new_path, &old_path).await?;
+		symlink_file(&new_path, &old_path).await?;
 	}
 
-	if config.media_compat_file_link && !new_exists && old_exists {
+	if config.media.compat_file_link && !new_exists && old_exists {
 		debug_warn!(
 			media_id = ?encode_key(key), ?new_path, ?old_path,
 			"Legacy media found without sha256 migration. Fixing..."
@@ -150,10 +159,10 @@ async fn handle_media_check(
 		);
 
 		tokio::fs::rename(&old_path, &new_path).await?;
-		tokio::fs::symlink(&new_path, &old_path).await?;
+		symlink_file(&new_path, &old_path).await?;
 	}
 
-	if !config.media_compat_file_link && old_exists && old_is_symlink().await {
+	if !config.media.compat_file_link && old_exists && old_is_symlink().await {
 		debug_warn!(
 			media_id = ?encode_key(key), ?new_path, ?old_path,
 			"Legacy link found but compat disabled. Cleansing symlink..."
@@ -168,4 +177,32 @@ async fn handle_media_check(
 	}
 
 	Ok(())
+}
+
+/// Links `link` to the file at `target`.
+///
+/// `tokio::fs::symlink` is unix-only. Windows distinguishes a link to a file
+/// from a link to a directory and offers `symlink_file` for the former, which
+/// is what every caller here wants. Elsewhere there is no portable equivalent
+/// to call.
+async fn symlink_file(target: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
+	#[cfg(unix)]
+	{
+		tokio::fs::symlink(target, link).await
+	}
+
+	#[cfg(windows)]
+	{
+		tokio::fs::symlink_file(target, link).await
+	}
+
+	#[cfg(not(any(unix, windows)))]
+	{
+		_ = (target, link);
+
+		Err(io::Error::new(
+			io::ErrorKind::Unsupported,
+			"Symlinks are not supported on this platform.",
+		))
+	}
 }

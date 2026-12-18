@@ -1,3 +1,8 @@
+//! Result aliases and composable result extensions.
+//!
+//! The module covers filtering, inspection, logging, flattening, and
+//! expectation helpers. Most adapters preserve the original result type.
+
 mod and_then_ref;
 mod debug_inspect;
 mod expect_unchecked;
@@ -13,6 +18,9 @@ mod map_ref;
 mod not_found;
 mod unwrap_infallible;
 mod unwrap_or_err;
+
+#[cfg(test)]
+mod tests;
 
 pub use self::{
 	and_then_ref::AndThenRef,
@@ -32,4 +40,8 @@ pub use self::{
 	unwrap_or_err::UnwrapOrErr,
 };
 
+/// Standard result type for core operations.
+///
+/// The success type defaults to `()`, while the error type defaults to the
+/// crate's [`crate::Error`]. Callers may override either type parameter.
 pub type Result<T = (), E = crate::Error> = std::result::Result<T, E>;

@@ -1,20 +1,26 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use futures::{FutureExt, StreamExt, TryStreamExt, future::try_join};
+use futures::{FutureExt, StreamExt, TryStreamExt, future::try_join, stream::unfold};
 use ruma::{
 	OwnedRoomId, OwnedUserId, RoomId, UserId,
 	api::{
 		appservice::event::push_events::v1::EphemeralData,
 		federation::transactions::edu::{Edu, TypingContent},
 	},
-	events::{EphemeralRoomEvent, typing::TypingEventContent},
+	events::{
+		EphemeralRoomEvent, GlobalAccountDataEventType, ignored_user_list::IgnoredUserListEvent,
+		typing::TypingEventContent,
+	},
 };
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{
+	RwLock,
+	broadcast::{self, error::RecvError},
+};
 use tuwunel_core::{
 	Result, Server,
 	debug::INFO_SPAN_LEVEL,
 	debug_info, trace,
-	utils::{self, BoolExt, IterStream},
+	utils::{BoolExt, IterStream, millis_since_unix_epoch},
 };
 
 use crate::sending::EduBuf;
@@ -22,11 +28,17 @@ use crate::sending::EduBuf;
 pub struct Service {
 	server: Arc<Server>,
 	services: Arc<crate::services::OnceServices>,
-	/// u64 is unix timestamp of timeout
-	pub typing: RwLock<BTreeMap<OwnedRoomId, BTreeMap<OwnedUserId, u64>>>,
-	/// timestamp of the last change to typing users
-	pub last_typing_update: RwLock<BTreeMap<OwnedRoomId, u64>>,
+	typing: RwLock<BTreeMap<OwnedRoomId, RoomTyping>>,
 	pub typing_update_sender: broadcast::Sender<OwnedRoomId>,
+}
+
+#[derive(Default)]
+struct RoomTyping {
+	// Unix epoch millisecond timestamp when each typing indicator expires.
+	users: BTreeMap<OwnedUserId, u64>,
+	// Global stream position of the last change to this room. The count permit must
+	// retire only after releasing the typing state lock.
+	update: u64,
 }
 
 impl crate::Service for Service {
@@ -35,7 +47,6 @@ impl crate::Service for Service {
 			server: args.server.clone(),
 			services: args.services.clone(),
 			typing: RwLock::new(BTreeMap::new()),
-			last_typing_update: RwLock::new(BTreeMap::new()),
 			typing_update_sender: broadcast::channel(100).0,
 		}))
 	}
@@ -60,20 +71,15 @@ impl Service {
 		debug_info!("typing started {user_id:?} in {room_id:?} timeout:{timeout:?}");
 
 		// update clients
-		self.typing
-			.write()
-			.await
-			.entry(room_id.to_owned())
-			.or_default()
-			.insert(user_id.to_owned(), timeout);
+		let mut typing = self.typing.write().await;
+		let room = typing.entry(room_id.to_owned()).or_default();
+		room.users.insert(user_id.to_owned(), timeout);
 
 		let count = self.services.globals.next_count();
 
-		self.last_typing_update
-			.write()
-			.await
-			.insert(room_id.to_owned(), *count);
+		room.update = *count;
 
+		drop(typing);
 		drop(count);
 
 		if self
@@ -114,20 +120,15 @@ impl Service {
 		debug_info!("typing stopped {user_id:?} in {room_id:?}");
 
 		// update clients
-		self.typing
-			.write()
-			.await
-			.entry(room_id.to_owned())
-			.or_default()
-			.remove(user_id);
+		let mut typing = self.typing.write().await;
+		let room = typing.entry(room_id.to_owned()).or_default();
+		room.users.remove(user_id);
 
 		let count = self.services.globals.next_count();
 
-		self.last_typing_update
-			.write()
-			.await
-			.insert(room_id.to_owned(), *count);
+		room.update = *count;
 
+		drop(typing);
 		drop(count);
 
 		if self
@@ -154,54 +155,97 @@ impl Service {
 			.map(|_| ())
 	}
 
-	pub async fn wait_for_update(&self, room_id: &RoomId) {
-		let mut receiver = self.typing_update_sender.subscribe();
-		while let Ok(next) = receiver.recv().await {
-			if next == room_id {
-				break;
-			}
+	/// Returns a future that resolves on the next typing update in this room.
+	///
+	/// The receiver subscribes before this returns, so the update is seen however
+	/// late the future is first polled. A lagged receiver has lost the messages it
+	/// would have matched, so it asks the room instead. Callers pass a retired
+	/// count as `since` and run `wait_pending` after registering, so an update at
+	/// or below it needs no wake.
+	pub fn wait_for_update(
+		&self,
+		room_id: OwnedRoomId,
+		since: u64,
+	) -> impl Future<Output = ()> + Send + '_ {
+		let receiver = self.typing_update_sender.subscribe();
+
+		// Not an `async fn`, which would defer the subscribe to the first poll.
+		// The block owns `room_id`: `any` rejects an async closure owning it.
+		async move {
+			unfold(receiver, async |mut receiver| Some((receiver.recv().await, receiver)))
+				.any(async |update| match update {
+					| Ok(next) => next == room_id,
+					| Err(RecvError::Lagged(_)) => self.lag_wakes(&room_id, since).await,
+					| Err(RecvError::Closed) => true,
+				})
+				.await;
 		}
+	}
+
+	/// Returns whether a receiver that lagged should wake for this room.
+	///
+	/// It should for an update past `since`, and for a typist past their timeout,
+	/// whom only a pass removes. This reads and leaves the removal to that pass: a
+	/// sibling's wake can drop the watcher at any await, and expiry removes typists
+	/// before it tells federation, so a drop there would lose the stop for good.
+	async fn lag_wakes(&self, room_id: &RoomId, since: u64) -> bool {
+		let now = millis_since_unix_epoch();
+
+		self.typing
+			.read()
+			.map(|typing| {
+				typing
+					.get(room_id)
+					.is_some_and(|room| room.update > since || room.has_expired(now))
+			})
+			.await
 	}
 
 	/// Makes sure that typing events with old timestamps get removed.
 	async fn typings_maintain(&self, room_id: &RoomId) -> Result {
-		let current_timestamp = utils::millis_since_unix_epoch();
-		let mut removable = Vec::new();
-
+		let current_timestamp = millis_since_unix_epoch();
 		let typing = self.typing.read().await;
-		let Some(room) = typing.get(room_id) else {
+		let has_expired = typing
+			.get(room_id)
+			.is_some_and(|room| room.has_expired(current_timestamp));
+
+		drop(typing);
+
+		if !has_expired {
+			return Ok(());
+		}
+
+		let current_timestamp = millis_since_unix_epoch();
+		let mut removable = Vec::new();
+		let mut typing = self.typing.write().await;
+		let Some(room) = typing.get_mut(room_id) else {
 			return Ok(());
 		};
 
-		for (user, timeout) in room {
-			if *timeout < current_timestamp {
+		room.users.retain(|user, timeout| {
+			let expired = *timeout < current_timestamp;
+			if expired {
 				removable.push(user.clone());
 			}
-		}
 
-		drop(typing);
+			expired.is_false()
+		});
 
 		if removable.is_empty() {
 			return Ok(());
 		}
 
-		let mut typing = self.typing.write().await;
-		let room = typing.entry(room_id.to_owned()).or_default();
-		for user in &removable {
-			debug_info!("typing timeout {user:?} in {room_id:?}");
-			room.remove(user);
-		}
-
-		drop(typing);
-
 		// update clients
 		let count = self.services.globals.next_count();
-		self.last_typing_update
-			.write()
-			.await
-			.insert(room_id.to_owned(), *count);
 
+		room.update = *count;
+
+		drop(typing);
 		drop(count);
+
+		for user in &removable {
+			debug_info!("typing timeout {user:?} in {room_id:?}");
+		}
 
 		if self
 			.typing_update_sender
@@ -222,7 +266,7 @@ impl Service {
 			.try_for_each(|user_id| self.federation_send(room_id, user_id, false));
 
 		try_join(appservice_send, federation_sends)
-			.boxed()
+			.boxed() // erase region
 			.await
 			.map(|_| ())
 	}
@@ -231,26 +275,25 @@ impl Service {
 	pub async fn last_typing_update(&self, room_id: &RoomId) -> Result<u64> {
 		self.typings_maintain(room_id).await?;
 
-		self.last_typing_update
+		self.typing
 			.read()
 			.await
 			.get(room_id)
-			.copied()
+			.map(|room| room.update)
 			.map(Ok)
 			.unwrap_or(Ok(0))
 	}
 
 	/// Returns the typing content with all typing users in the room.
 	async fn typings_content(&self, room_id: &RoomId) -> TypingEventContent {
-		let room_typing_indicators = self.typing.read().await.get(room_id).cloned();
+		let typing = self.typing.read().await;
+		let user_ids = typing
+			.get(room_id)
+			.into_iter()
+			.flat_map(|room| room.users.keys().cloned())
+			.collect();
 
-		let Some(typing_indicators) = room_typing_indicators else {
-			return TypingEventContent { user_ids: Vec::new() };
-		};
-
-		TypingEventContent {
-			user_ids: typing_indicators.into_keys().collect(),
-		}
+		TypingEventContent { user_ids }
 	}
 
 	/// Sends a typing EDU to all appservices interested in the room.
@@ -276,27 +319,84 @@ impl Service {
 		room_id: &RoomId,
 		sender_user: &UserId,
 	) -> Result<Vec<OwnedUserId>> {
-		let room_typing_indicators = self.typing.read().await.get(room_id).cloned();
+		let typing = self.typing.read().await;
+		let user_ids = typing
+			.get(room_id)
+			.into_iter()
+			.flat_map(|room| room.users.keys().cloned())
+			.collect();
+		drop(typing);
 
-		let Some(typing_indicators) = room_typing_indicators else {
-			return Ok(Vec::new());
-		};
+		Ok(self
+			.filter_typing_users(user_ids, sender_user)
+			.await)
+	}
 
-		let user_ids: Vec<_> = typing_indicators
-			.into_keys()
-			.stream()
-			.filter_map(async |typing_user_id| {
-				self.services
-					.users
-					.user_is_ignored(&typing_user_id, sender_user)
-					.await
-					.eq(&false)
-					.then_some(typing_user_id)
-			})
-			.collect()
+	/// Returns one coherent typing update token and visible user snapshot.
+	///
+	/// The predicate checks the token under the same lock and can skip cloning
+	/// stale users. Selected user IDs are captured before ignored users are
+	/// filtered after releasing the lock.
+	pub async fn typing_snapshot_for_user<Select>(
+		&self,
+		room_id: &RoomId,
+		sender_user: &UserId,
+		select: Select,
+	) -> Result<Option<(u64, Vec<OwnedUserId>)>>
+	where
+		Select: FnOnce(u64) -> bool + Send,
+	{
+		self.typings_maintain(room_id).await?;
+
+		let typing = self.typing.read().await;
+		let room = typing.get(room_id);
+		let update = room.map_or(0, |room| room.update);
+
+		if !select(update) {
+			return Ok(None);
+		}
+
+		let user_ids = room
+			.into_iter()
+			.flat_map(|room| room.users.keys().cloned())
+			.collect();
+
+		drop(typing);
+
+		let user_ids = self
+			.filter_typing_users(user_ids, sender_user)
 			.await;
 
-		Ok(user_ids)
+		Ok(Some((update, user_ids)))
+	}
+
+	async fn filter_typing_users(
+		&self,
+		user_ids: Vec<OwnedUserId>,
+		sender_user: &UserId,
+	) -> Vec<OwnedUserId> {
+		if user_ids.is_empty() {
+			return user_ids;
+		}
+
+		let ignored: Option<IgnoredUserListEvent> = self
+			.services
+			.account_data
+			.get_global(sender_user, GlobalAccountDataEventType::IgnoredUserList)
+			.await
+			.ok();
+
+		user_ids
+			.into_iter()
+			.filter(|user_id| {
+				ignored.as_ref().is_none_or(|ignored| {
+					!ignored
+						.content
+						.ignored_users
+						.contains_key::<UserId>(user_id.as_ref())
+				})
+			})
+			.collect()
 	}
 
 	async fn federation_send(&self, room_id: &RoomId, user_id: &UserId, typing: bool) -> Result {
@@ -305,7 +405,7 @@ impl Service {
 			"tried to broadcast typing status of remote user",
 		);
 
-		if !self.server.config.allow_outgoing_typing {
+		if !self.server.config.typing.allow_outgoing {
 			return Ok(());
 		}
 
@@ -322,4 +422,8 @@ impl Service {
 
 		Ok(())
 	}
+}
+
+impl RoomTyping {
+	fn has_expired(&self, now: u64) -> bool { self.users.values().any(|timeout| *timeout < now) }
 }

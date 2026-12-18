@@ -4,37 +4,20 @@
 //! Top-level helpers normalize executable paths, parse device metadata, and
 //! classify socket file descriptors on Unix.
 
-/// CPU topology, affinity, and parallelism utilities.
-///
-/// The helpers inspect logical-core availability and derive sibling sets for
-/// simultaneous multithreading and hardware nodes. Platform-specific
-/// implementations provide available parallelism and current-CPU data.
 pub mod compute;
 
-/// Process resource-limit utilities.
-///
-/// The helpers query soft and hard limits and raise selected soft limits when
-/// supported. Platform-specific implementations provide neutral fallbacks when
-/// an interface is unavailable.
 pub mod limits;
 
-/// Block-device and queue-discovery utilities.
-///
-/// The helpers inspect filesystem metadata and system block-device information.
-/// Discovery covers backing device names, software RAID, and multi-queue
-/// properties.
 pub mod storage;
 
-/// Process and thread resource-usage utilities.
-///
-/// The helpers expose memory measurements and operating-system usage records.
-/// Platform-specific implementations provide neutral fallback values where
-/// native accounting is unavailable.
 pub mod usage;
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests;
 
 #[cfg(unix)]
 use std::os::fd::AsFd;
-use std::path::PathBuf;
+use std::{env::vars_os, path::PathBuf, process::Command};
 
 #[cfg(unix)]
 use nix::{
@@ -48,6 +31,29 @@ pub use self::{
 	usage::{Usage, statm, thread_usage, usage},
 };
 use crate::{Result, at};
+
+/// Removes inherited environment names matching any supplied prefix from a command.
+///
+/// Names are trimmed before ASCII-case-insensitive prefix matching. Other
+/// environment variables and command settings are retained.
+#[must_use]
+pub fn command_without_env_prefixes(command: Command, prefixes: &[&str]) -> Command {
+	vars_os()
+		.map(|(name, _)| name)
+		.filter(|name| {
+			let name = name.to_string_lossy();
+			let name = name.trim();
+
+			prefixes.iter().any(|prefix| {
+				name.get(..prefix.len())
+					.is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+			})
+		})
+		.fold(command, |mut command, name| {
+			command.env_remove(name);
+			command
+		})
+}
 
 /// Returns the current executable path without a trailing deletion marker.
 ///

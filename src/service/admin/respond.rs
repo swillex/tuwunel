@@ -1,5 +1,3 @@
-use std::io;
-
 use futures::{FutureExt, TryStreamExt};
 use ruma::{
 	EventId, OwnedEventId, RoomId, UserId,
@@ -15,14 +13,17 @@ use ruma::{
 };
 use serde::Deserialize;
 use tuwunel_core::{
-	Error, Event, Result, error,
+	Error, Result, error,
 	error::default_log,
 	implement,
+	utils::{json::serialized_len, stream::IterStream, string::chunk},
+};
+use tuwunel_matrix::{
+	Event,
 	pdu::{MAX_PDU_BYTES, PduBuilder},
-	utils::{stream::IterStream, string::chunk},
 };
 
-use super::CommandOutput;
+use super::{CommandOutput, notices::notice_markdown};
 use crate::rooms::state::RoomMutexGuard;
 
 /// Room event relation carried by an admin response.
@@ -60,11 +61,6 @@ struct ExtractRelatesTo {
 	relates_to: EncryptedRelation,
 }
 
-/// An `io::Write` sink that counts bytes without buffering them, for measuring
-/// serialized length.
-#[derive(Default)]
-struct Counter(usize);
-
 #[implement(super::Service)]
 pub(super) async fn handle_response(
 	&self,
@@ -86,19 +82,20 @@ pub(super) async fn handle_response(
 		pdu.sender()
 	};
 
-	let threads = self.services.server.config.admin_output_threads;
+	let threads = self.services.server.config.admin.output_threads;
 	let mode = command_thread(&pdu)
 		.or_else(|| threads.then(|| reply_id.to_owned()))
 		.map_or_else(|| Mode::Reply(reply_id.to_owned()), Mode::Thread);
 
 	self.respond(&output, pdu.room_id(), response_sender, &mode)
-		.boxed()
+		.boxed() // size firewall
 		.await
 }
 
-/// Splits the output across up to `admin_output_max_events` reply or thread
-/// events; output needing more events, or any output when the limit is zero,
-/// is uploaded and posted as a single file attachment instead.
+/// Splits output across up to `admin.output_max_events` reply or thread events.
+///
+/// Output needing more events, or any output when the limit is zero, is uploaded
+/// and posted as a single file attachment instead.
 #[implement(super::Service)]
 async fn respond(
 	&self,
@@ -112,7 +109,8 @@ async fn respond(
 		.services
 		.server
 		.config
-		.admin_output_max_events;
+		.admin
+		.output_max_events;
 
 	let segments = (max_events != 0)
 		.then(|| {
@@ -125,7 +123,7 @@ async fn respond(
 	match segments {
 		| Some(segments) =>
 			self.send_segments(&segments, room_id, sender, mode, markdown)
-				.boxed()
+				.boxed() // size firewall
 				.await,
 		| None => {
 			let mut content = self.attach(output).await.unwrap_or_else(|e| {
@@ -142,7 +140,7 @@ async fn respond(
 			content.relates_to = Some(mode.relation(None));
 
 			self.respond_to_room(content, room_id, sender)
-				.boxed()
+				.boxed() // cold arm
 				.await
 		},
 	}
@@ -185,7 +183,7 @@ async fn send_segments(
 
 	if let Err(e) = result {
 		self.handle_response_error(e, room_id, sender, &state_lock)
-			.boxed()
+			.boxed() // cold arm
 			.await
 			.unwrap_or_else(default_log);
 	}
@@ -211,7 +209,7 @@ pub(super) async fn respond_to_room(
 		.await
 	{
 		self.handle_response_error(e, room_id, user_id, &state_lock)
-			.boxed()
+			.boxed() // cold arm
 			.await
 			.unwrap_or_else(default_log);
 	}
@@ -236,7 +234,7 @@ async fn handle_response_error(
 	self.services
 		.timeline
 		.build_and_append_pdu(PduBuilder::timeline(&content), user_id, room_id, state_lock)
-		.boxed()
+		.boxed() // size firewall
 		.await?;
 
 	Ok(())
@@ -254,10 +252,7 @@ fn command_thread(pdu: &impl Event) -> Option<OwnedEventId> {
 }
 
 fn fits_segment(text: &str, markdown: bool) -> bool {
-	let mut counter = Counter::default();
-
-	serde_json::to_writer(&mut counter, &notice(text, markdown))
-		.is_ok_and(|()| counter.0 <= SEGMENT_BUDGET)
+	serialized_len(&notice(text, markdown)).is_ok_and(|len| len <= SEGMENT_BUDGET)
 }
 
 impl Mode {
@@ -273,19 +268,9 @@ impl Mode {
 
 fn notice(text: &str, markdown: bool) -> RoomMessageEventContent {
 	match markdown {
-		| true => RoomMessageEventContent::notice_markdown(text),
+		| true => notice_markdown(text),
 		| false => RoomMessageEventContent::notice_plain(text),
 	}
-}
-
-impl io::Write for Counter {
-	fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-		self.0 = self.0.saturating_add(buf.len());
-
-		Ok(buf.len())
-	}
-
-	fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
 fn thread_relation(root: &EventId) -> MessageRelation {

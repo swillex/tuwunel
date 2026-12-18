@@ -4,8 +4,8 @@ use std::{
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use futures::{StreamExt, future::join};
-use hmac::{Hmac, Mac};
+use aws_lc_rs::hmac;
+use futures::{TryStreamExt, future::try_join};
 use reqwest::StatusCode;
 use ruma::{
 	OwnedUserId, UserId,
@@ -15,13 +15,9 @@ use ruma::{
 	},
 };
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 use tokio::time::timeout;
-use tuwunel_core::{
-	Err, Result, implement,
-	matrix::{event::Event, pdu::PduEvent},
-	warn,
-};
+use tuwunel_core::{Err, Result, implement, warn};
+use tuwunel_matrix::{event::Event, pdu::PduEvent};
 
 use super::Service;
 use crate::client::read_response_capped;
@@ -169,19 +165,19 @@ async fn direct_authorization_context(
 		return Ok(None);
 	}
 
-	let (joined, invited) = join(
+	let (joined, invited) = try_join(
 		self.services
 			.state_cache
-			.room_members(pdu.room_id())
-			.map(ToOwned::to_owned)
-			.collect::<Vec<_>>(),
+			.room_members_checked(pdu.room_id())
+			.map_ok(ToOwned::to_owned)
+			.try_collect::<Vec<_>>(),
 		self.services
 			.state_cache
-			.room_members_invited(pdu.room_id())
-			.map(ToOwned::to_owned)
-			.collect::<Vec<_>>(),
+			.room_members_invited_checked(pdu.room_id())
+			.map_ok(ToOwned::to_owned)
+			.try_collect::<Vec<_>>(),
 	)
-	.await;
+	.await?;
 	let participants = joined
 		.into_iter()
 		.chain(invited)
@@ -264,14 +260,14 @@ fn room_context(
 }
 
 fn hmac_signature(secret: &str, timestamp: &str, nonce: &str, body: &[u8]) -> String {
-	let mut hmac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
-		.expect("HMAC-SHA256 accepts arbitrary key lengths");
+	let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+	let mut hmac = hmac::Context::with_key(&key);
 	hmac.update(timestamp.as_bytes());
 	hmac.update(b".");
 	hmac.update(nonce.as_bytes());
 	hmac.update(b".");
 	hmac.update(body);
-	format!("sha256={}", hex_lower(&hmac.finalize().into_bytes()))
+	format!("sha256={}", hex_lower(hmac.sign().as_ref()))
 }
 
 fn random_uuid_v4() -> String {

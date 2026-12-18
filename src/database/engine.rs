@@ -4,8 +4,8 @@
 //! shared open-time context, and the flags fixed at open (read-only, secondary,
 //! checksums). Per-column-family reads and writes go through `Map`; the methods
 //! here act on the database as a whole: WAL flush and sync, memtable flush,
-//! manual compaction and primary catch-up, property queries, and the cork
-//! counter that coalesces WAL writes (see the `cork` module).
+//! manual compaction and primary catch-up, checkpoints, property queries, and
+//! the cork counter that coalesces WAL writes (see the `cork` module).
 
 mod backup;
 mod cf_opts;
@@ -25,6 +25,7 @@ mod tests;
 use std::{
 	collections::BTreeMap,
 	ffi::CStr,
+	path::Path,
 	sync::{
 		Arc, OnceLock, Weak,
 		atomic::{AtomicU32, Ordering},
@@ -32,10 +33,10 @@ use std::{
 };
 
 use rocksdb::{
-	AsColumnFamilyRef, BoundColumnFamily, DBCommon, DBWithThreadMode, MultiThreaded,
-	WaitForCompactOptions, WriteOptions,
+	AsColumnFamilyRef, BoundColumnFamily, DBCommon, DBWithThreadMode, FlushOptions,
+	MultiThreaded, WaitForCompactOptions, WriteOptions, checkpoint::Checkpoint,
 };
-use tuwunel_core::{Err, Result, debug, implement, info, warn};
+use tuwunel_core::{Err, Result, debug, err, implement, info, warn};
 
 use crate::{
 	Context, Map,
@@ -104,11 +105,18 @@ impl Engine {
 		self.db.wait_for_compact(&opts).map_err(map_err)
 	}
 
-	/// Flush the memtables to SST files (a RocksDB LSM-tree flush).
+	/// Flush every column family's memtable to SST files (a RocksDB LSM-tree
+	/// flush).
 	///
-	/// Forces buffered writes out of memory into the on-disk LSM tree. An LSM
-	/// flush, not a libc `fflush(3)` or `fsync(2)`, and distinct from the
-	/// `flush` and `sync` methods here, which act on the write-ahead log.
+	/// Forces buffered writes out of memory into the on-disk LSM tree for all
+	/// opened families in one request, atomically when `rocksdb_atomic_flush`
+	/// is set. An LSM flush, not a libc `fflush(3)` or `fsync(2)`, and distinct
+	/// from the `flush` and `sync` methods here, which act on the write-ahead
+	/// log.
+	///
+	/// # Panics
+	///
+	/// Panics on a read-only or secondary database, which cannot flush.
 	#[tracing::instrument(
 		level = "info",
 		skip_all,
@@ -117,8 +125,32 @@ impl Engine {
 		),
 	)]
 	pub fn sort(&self) -> Result {
-		let flushoptions = rocksdb::FlushOptions::default();
-		result(DBCommon::flush_opt(&self.db, &flushoptions))
+		assert!(!self.is_read_only(), "memtables cannot be flushed on a read-only database");
+
+		let cfs: Vec<_> = self
+			.db
+			.cf_names()
+			.iter()
+			.filter_map(|name| self.db.cf_handle(name))
+			.collect();
+
+		let cfs: Vec<&_> = cfs.iter().collect();
+		let opts = FlushOptions::default();
+
+		result(DBCommon::flush_cfs_opt(&self.db, &cfs, &opts))
+	}
+
+	/// Creates a physical checkpoint of the database at `path`.
+	///
+	/// `log_size` is forwarded to RocksDB as the write-ahead log size threshold
+	/// for flushing before checkpoint creation. A value of zero forces a flush.
+	#[tracing::instrument(level = "info", skip(self))]
+	pub fn checkpoint(&self, path: &Path, log_size: u64) -> Result {
+		let checkpoint = Checkpoint::new(&self.db).map_err(map_err)?;
+
+		checkpoint
+			.create_checkpoint_with_log_size(path, log_size)
+			.map_err(map_err)
 	}
 
 	/// Catch a secondary instance up to the primary's latest writes.
@@ -189,7 +221,21 @@ impl Engine {
 			.and_then(|val| val.map_or_else(|| Err!("Property {name:?} not found."), Ok))
 	}
 
+	/// Reads a database-wide property by name.
+	///
+	/// RocksDB keeps the database's own statistics (`rocksdb.dbstats`) with the
+	/// default column family, so a map's family reads them as zeros.
+	pub fn db_property(&self, name: &str) -> Result<String> {
+		result(self.db.property_value(name))
+			.and_then(|val| val.map_or_else(|| Err!("Property {name:?} not found."), Ok))
+	}
+
 	/// Look up a column-family handle by name.
+	///
+	/// The handle refers to a family opened with this database and remains tied
+	/// to the engine's lifetime.
+	///
+	/// # Panics
 	///
 	/// Panics if the family was not described before the database was opened.
 	pub(crate) fn cf(&self, name: &str) -> Arc<BoundColumnFamily<'_>> {
@@ -198,12 +244,40 @@ impl Engine {
 			.expect("column must be described prior to database open")
 	}
 
-	/// Whether a column family with this name exists.
+	/// Reports whether a column family with this name exists.
+	///
+	/// The lookup consults the handles currently opened by RocksDB. It does not
+	/// create a missing family.
 	#[inline]
 	#[must_use]
 	pub fn has_cf(&self, name: &str) -> bool { self.db.cf_handle(name).is_some() }
 
-	/// The latest RocksDB sequence number, a monotonic counter of writes.
+	/// Lists every column family open on this database.
+	///
+	/// The order is unspecified. A family this build does not describe is
+	/// included, as is the unused `default` family.
+	#[inline]
+	pub fn column_names(&self) -> impl Iterator<Item = String> + Send + use<> {
+		self.db.cf_names().into_iter()
+	}
+
+	/// Reports the bytes a column family's table files occupy.
+	///
+	/// Rows still in memtables are not counted. An unknown family is an error.
+	pub fn column_size(&self, name: &str) -> Result<u64> {
+		let cf = self
+			.db
+			.cf_handle(name)
+			.ok_or_else(|| err!(Database("column family {name:?} is not open")))?;
+
+		self.property_integer(&cf, c"rocksdb.total-sst-files-size")
+	}
+
+	/// Returns the latest RocksDB sequence number.
+	///
+	/// RocksDB assigns sequence numbers to committed writes, so this value
+	/// marks the engine's current write position. The number is local to this
+	/// database.
 	#[inline]
 	#[must_use]
 	#[tracing::instrument(
@@ -221,12 +295,18 @@ impl Engine {
 		sequence
 	}
 
-	/// Whether writes are rejected: true for a read-only or secondary open.
+	/// Reports whether this engine rejects writes.
+	///
+	/// Both read-only and secondary opens reject writes through their database
+	/// handle. A writable primary open returns false.
 	#[inline]
 	#[must_use]
 	pub fn is_read_only(&self) -> bool { self.secondary || self.read_only }
 
-	/// Whether the database was opened as a secondary follower of a primary.
+	/// Reports whether the database follows a primary as a secondary.
+	///
+	/// A secondary advances its view when [`Self::update`] catches up with the
+	/// primary. Writes through the secondary handle are rejected.
 	#[inline]
 	#[must_use]
 	pub fn is_secondary(&self) -> bool { self.secondary }

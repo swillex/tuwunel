@@ -4,15 +4,15 @@ Tuwunel runs [Complemau](https://github.com/matrix-construct/complement/tree/tuw
 
 ## Counts
 
-- Test groups: 35. Passing: **88.6%**
-  - ✅ `pass`: 31
+- Test groups: 34. Passing: **85.3%**
+  - ✅ `pass`: 29
   - 🟨 `some`: 0
-  - ❌ `fail`: 4
+  - 🟥 `fail`: 5
   - ⬛ `skip`: 0
 
 - Subtests: 63. Passing: **96.8%**
   - ✅ `pass`: 61
-  - ❌ `fail`: 2
+  - 🟥 `fail`: 2
   - ⬛ `skip`: 0
 
 ## All Top-Level Tests
@@ -22,20 +22,20 @@ Tuwunel runs [Complemau](https://github.com/matrix-construct/complement/tree/tuw
 | ✅ | 6/0/0 | `ComplemauAppservicePDUInterest` |
 | ✅ | – | `ComplemauAppservicePDUInterestRemoteSender` |
 | ✅ | – | `ComplemauAppserviceReceivesOTKCountsAndFallbackKeys` |
-| ❌ | – | `ComplemauAppserviceReceivesPresence` |
-| ❌ | – | `ComplemauAppserviceReceivesReceiptOnce` |
+| 🟥 | – | `ComplemauAppserviceReceivesPresence` |
+| ✅ | – | `ComplemauAppserviceReceivesReceiptOnce` |
 | ✅ | – | `ComplemauAppserviceReceivesToDevice` |
 | ✅ | – | `ComplemauAppserviceReceivesTyping` |
 | ✅ | 15/0/0 | `ComplemauAppserviceRegistrationLoginAndMSC4190Devices` |
 | ✅ | – | `ComplemauAppserviceRoomAliasQuery` |
 | ✅ | – | `ComplemauAppserviceScopesTypingByInterest` |
-| ✅ | – | `ComplemauAppserviceServesDeviceKeys` |
-| ✅ | – | `ComplemauAppserviceServesDeviceKeysOverFederation` |
-| ✅ | – | `ComplemauAppserviceServesOneTimeKeys` |
+| 🟥 | – | `ComplemauAppserviceServesDeviceKeys` |
+| 🟥 | – | `ComplemauAppserviceServesDeviceKeysOverFederation` |
+| 🟥 | – | `ComplemauAppserviceServesOneTimeKeys` |
 | ✅ | 3/0/0 | `ComplemauAppserviceThirdPartyEdges` |
 | ✅ | 2/0/0 | `ComplemauAppserviceThirdPartyLookups` |
 | ✅ | 2/0/0 | `ComplemauAppserviceThirdPartyProtocols` |
-| ❌ | 0/2/0 | `ComplemauAppserviceUserQueries` |
+| 🟥 | 0/2/0 | `ComplemauAppserviceUserQueries` |
 | ✅ | – | `ComplemauDeviceListsRegistrationGateAndDeviceChanges` |
 | ✅ | – | `ComplemauDeviceListsRemoteRoomSharer` |
 | ✅ | 4/0/0 | `ComplemauDirectoryExcludesAppserviceUsers` |
@@ -47,7 +47,6 @@ Tuwunel runs [Complemau](https://github.com/matrix-construct/complement/tree/tuw
 | ✅ | 2/0/0 | `ComplemauPingRoundTripAndAuthorization` |
 | ✅ | – | `ComplemauReceiptBatchingHasNoLoss` |
 | ✅ | – | `ComplemauToDeviceBurstExcludesUninterestedAppservice` |
-| ❌ | – | `ComplemauToDeviceBurstFansOut` |
 | ✅ | – | `ComplemauToDeviceManyRecipients` |
 | ✅ | – | `ComplemauTransactionBatchCapAndOrdering` |
 | ✅ | – | `ComplemauTransactionDedupAndUniquifier` |

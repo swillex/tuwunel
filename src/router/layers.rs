@@ -5,7 +5,7 @@ use std::{
 	any::Any,
 	convert::Infallible,
 	mem::replace,
-	sync::Arc,
+	sync::{Arc, atomic::Ordering},
 	task::{Context, Poll},
 	time::Duration,
 };
@@ -18,10 +18,14 @@ use axum::{
 use futures::{FutureExt, future::Map};
 use http::{
 	HeaderValue, Method, StatusCode,
-	header::{self, ETAG, HeaderName, IF_MATCH, IF_NONE_MATCH},
-	uri::PathAndQuery,
+	header::{
+		self, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HeaderName, IF_MATCH, IF_NONE_MATCH,
+		X_FRAME_OPTIONS,
+	},
 };
 use ipnet::IpNet;
+#[cfg(feature = "sentry_telemetry")]
+use sentry_tower::NewSentryLayer;
 use tower::{
 	Layer, Service, ServiceBuilder,
 	layer::util::Identity,
@@ -37,7 +41,9 @@ use tower_http::{
 };
 use tracing::Level;
 use tuwunel_api::router::{ConfiguredIpSource, TrustedPeerSubnets, state::Guard};
-use tuwunel_core::{Result, Server, config::IpSource, debug, error};
+use tuwunel_core::{
+	Result, Server, config::IpSource, debug, error, utils::content_disposition::content_type_is,
+};
 use tuwunel_service::Services;
 
 use crate::{request, router};
@@ -73,7 +79,15 @@ pub(crate) fn build(services: &Arc<Services>) -> Result<(Router, Guard)> {
 	let layers = ServiceBuilder::new();
 
 	#[cfg(feature = "sentry_telemetry")]
-	let layers = layers.layer(sentry_tower::NewSentryLayer::<http::Request<_>>::new_from_top());
+	let sentry = server
+		.config
+		.telemetry
+		.sentry
+		.enable
+		.then(NewSentryLayer::<Request>::new_from_top);
+
+	#[cfg(feature = "sentry_telemetry")]
+	let layers = layers.option_layer(sentry);
 
 	#[cfg(any(
 		feature = "zstd_compression",
@@ -96,17 +110,17 @@ pub(crate) fn build(services: &Arc<Services>) -> Result<(Router, Guard)> {
 			services: Arc::clone(services),
 			handler: request::handle,
 		})
-		.layer(trusted_peer_subnets_layer(&server.config.ip_source_trusted_subnets))
-		.layer(ip_source_layer(server.config.ip_source))
+		.layer(trusted_peer_subnets_layer(&server.config.http.ip_source_trusted_subnets))
+		.layer(ip_source_layer(server.config.http.ip_source))
 		.layer(ResponseBodyTimeoutLayer::new(Duration::from_secs(
-			server.config.client_response_timeout,
+			server.config.http.response_timeout,
 		)))
 		.layer(RequestBodyTimeoutLayer::new(Duration::from_secs(
-			server.config.client_receive_timeout,
+			server.config.http.receive_timeout,
 		)))
 		.layer(TimeoutLayer::with_status_code(
 			StatusCode::REQUEST_TIMEOUT,
-			Duration::from_secs(server.config.client_request_timeout),
+			Duration::from_secs(server.config.http.request_timeout),
 		))
 		.layer(SetResponseHeaderLayer::if_not_present(
 			header::X_CONTENT_TYPE_OPTIONS,
@@ -166,7 +180,7 @@ fn compression_layer(server: &Server) -> tower_http::compression::CompressionLay
 
 	#[cfg(feature = "zstd_compression")]
 	{
-		compression_layer = if server.config.zstd_compression {
+		compression_layer = if server.config.http.compression.zstd {
 			compression_layer.zstd(true)
 		} else {
 			compression_layer.no_zstd()
@@ -175,7 +189,7 @@ fn compression_layer(server: &Server) -> tower_http::compression::CompressionLay
 
 	#[cfg(feature = "gzip_compression")]
 	{
-		compression_layer = if server.config.gzip_compression {
+		compression_layer = if server.config.http.compression.gzip {
 			compression_layer.gzip(true)
 		} else {
 			compression_layer.no_gzip()
@@ -184,7 +198,7 @@ fn compression_layer(server: &Server) -> tower_http::compression::CompressionLay
 
 	#[cfg(feature = "brotli_compression")]
 	{
-		compression_layer = if server.config.brotli_compression {
+		compression_layer = if server.config.http.compression.brotli {
 			compression_layer.br(true)
 		} else {
 			compression_layer.no_br()
@@ -208,7 +222,7 @@ fn cors_layer(server: &Server) -> CorsLayer {
 	let headers: [HeaderName; 7] = [
 		header::ACCEPT,
 		header::AUTHORIZATION,
-		header::CONTENT_TYPE,
+		CONTENT_TYPE,
 		IF_MATCH,
 		IF_NONE_MATCH,
 		header::ORIGIN,
@@ -217,6 +231,7 @@ fn cors_layer(server: &Server) -> CorsLayer {
 
 	let allow_origin_list = server
 		.config
+		.http
 		.access_control_allow_origin
 		.iter()
 		.map(AsRef::as_ref)
@@ -225,6 +240,7 @@ fn cors_layer(server: &Server) -> CorsLayer {
 
 	let allow_origin = if !server
 		.config
+		.http
 		.access_control_allow_origin
 		.is_empty()
 	{
@@ -242,7 +258,7 @@ fn cors_layer(server: &Server) -> CorsLayer {
 }
 
 fn body_limit_layer(server: &Server) -> DefaultBodyLimit {
-	DefaultBodyLimit::max(server.config.max_request_size)
+	DefaultBodyLimit::max(server.config.http.max_request_size)
 }
 
 fn trusted_peer_subnets_layer(
@@ -256,26 +272,33 @@ fn ip_source_layer(source: Option<IpSource>) -> Either<Extension<ConfiguredIpSou
 }
 
 fn html_layer<T>() -> MapResponseLayer<impl Fn(http::Response<T>) -> http::Response<T> + Clone> {
-	MapResponseLayer::new(|mut response: http::Response<T>| {
-		let headers = response.headers_mut();
+	MapResponseLayer::new(set_html_headers)
+}
 
-		if headers
-			.get(header::CONTENT_TYPE)
-			.map(HeaderValue::to_str)
-			.and_then(Result::ok)
-			.is_some_and(|val| val.contains("text/html"))
-		{
-			headers
-				.entry(header::CONTENT_SECURITY_POLICY)
-				.or_insert(HeaderValue::from_static(const_str::join!(TUWUNEL_CSP, ";")));
+/// Denies framing and foreign scripts for a response that is HTML.
+///
+/// The Content-Type is echoed from whoever uploaded the media, so the media
+/// type decides on its own and regardless of case: a parameter that merely
+/// mentions HTML leaves a response that is not HTML alone.
+fn set_html_headers<T>(mut response: http::Response<T>) -> http::Response<T> {
+	let headers = response.headers_mut();
 
-			headers
-				.entry(header::X_FRAME_OPTIONS)
-				.or_insert(HeaderValue::from_static("DENY"));
-		}
+	let content_type = headers
+		.get(CONTENT_TYPE)
+		.map(HeaderValue::to_str)
+		.and_then(Result::ok);
 
-		response
-	})
+	if content_type_is(content_type, "text/html") {
+		headers
+			.entry(CONTENT_SECURITY_POLICY)
+			.or_insert(HeaderValue::from_static(const_str::join!(TUWUNEL_CSP, ";")));
+
+		headers
+			.entry(X_FRAME_OPTIONS)
+			.or_insert(HeaderValue::from_static("DENY"));
+	}
+
+	response
 }
 
 #[tracing::instrument(name = "panic", level = "error", skip_all)]
@@ -288,26 +311,23 @@ fn catch_panic(
 		.server
 		.metrics
 		.requests_panic
-		.fetch_add(1, std::sync::atomic::Ordering::Release);
+		.fetch_add(1, Ordering::Release);
 
-	let details = match err.downcast_ref::<String>() {
-		| Some(s) => s.clone(),
-		| _ => match err.downcast_ref::<&str>() {
-			| Some(s) => (*s).to_owned(),
-			| _ => "Unknown internal server error occurred.".to_owned(),
-		},
-	};
+	let details = err
+		.downcast_ref::<String>()
+		.map(String::as_str)
+		.or_else(|| err.downcast_ref::<&str>().copied())
+		.unwrap_or("Unknown internal server error occurred.");
 
 	error!("{details:#}");
 	let body = serde_json::json!({
 		"errcode": "M_UNKNOWN",
 		"error": "M_UNKNOWN: Internal server error occurred",
-		"details": details,
 	});
 
 	http::Response::builder()
 		.status(StatusCode::INTERNAL_SERVER_ERROR)
-		.header(header::CONTENT_TYPE, "application/json")
+		.header(CONTENT_TYPE, "application/json")
 		.body(http_body_util::Full::from(body.to_string()))
 		.expect("Failed to create response for our panic catcher?")
 }
@@ -327,13 +347,7 @@ fn tracing_span<T>(request: &http::Request<T>) -> tracing::Span {
 	}
 }
 
-fn request_path_str<T>(request: &http::Request<T>) -> &str {
-	request
-		.uri()
-		.path_and_query()
-		.map(PathAndQuery::as_str)
-		.unwrap_or("/")
-}
+fn request_path_str<T>(request: &http::Request<T>) -> &str { request.uri().path() }
 
 fn truncated_matched_path(path: &MatchedPath) -> &str {
 	path.as_str()

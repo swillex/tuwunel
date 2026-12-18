@@ -1,23 +1,33 @@
 mod notifications;
 mod pushers;
+mod pushers_ack;
 mod pushers_set;
 mod pushrules;
 mod pushrules_global;
 mod pushrules_rule;
 mod pushrules_rule_actions;
 mod pushrules_rule_enabled;
+#[cfg(test)]
+mod tests;
 
 use ruma::{
 	UserId,
 	events::{GlobalAccountDataEventType, push_rules::PushRulesEvent},
-	push::{PredefinedContentRuleId, PredefinedOverrideRuleId},
+	push::{
+		AnyPushRuleRef, NewPushRule, PredefinedContentRuleId, PredefinedOverrideRuleId, RuleKind,
+		Ruleset, SimplePushRule,
+	},
 };
-use tuwunel_core::{Result, err};
-use tuwunel_service::Services;
+use tuwunel_core::{Err, Result, err, utils::json::serialized_len};
+use tuwunel_service::{
+	Services,
+	account_data::{MAX_RULE_BYTES, MAX_RULE_ID_BYTES, admits_rule},
+};
 
 pub(crate) use self::{
 	notifications::get_notifications_route,
 	pushers::get_pushers_route,
+	pushers_ack::ack_pusher_route,
 	pushers_set::set_pushers_route,
 	pushrules::get_pushrules_all_route,
 	pushrules_global::get_pushrules_global_route,
@@ -45,6 +55,42 @@ async fn save_push_rules(
 		.account_data
 		.update(None, sender_user, ty.to_string().into(), &serde_json::to_value(event)?)
 		.await
+}
+
+fn check_rule_admission(ruleset: &Ruleset, rule: &NewPushRule) -> Result {
+	let rule_id = rule.rule_id();
+
+	if rule_id.len() > MAX_RULE_ID_BYTES {
+		return Err!(Request(TooLarge("Push rule ID is too long.")));
+	}
+
+	if !admits_rule(ruleset, rule.kind(), rule_id) {
+		return Err!(Request(InvalidParam("Account has too many push rules.")));
+	}
+
+	Ok(())
+}
+
+fn check_rule_size(ruleset: &Ruleset, kind: RuleKind, rule_id: &str) -> Result {
+	let rule = ruleset
+		.get(kind, rule_id)
+		.ok_or_else(|| err!(Request(NotFound("Push rule not found."))))?;
+
+	let size = match rule {
+		| AnyPushRuleRef::Override(rule) | AnyPushRuleRef::Underride(rule) =>
+			serialized_len(&(&rule.conditions, &rule.actions))?,
+
+		| AnyPushRuleRef::Content(rule) => serialized_len(&(&rule.pattern, &rule.actions))?,
+
+		| AnyPushRuleRef::Room(SimplePushRule { actions, .. })
+		| AnyPushRuleRef::Sender(SimplePushRule { actions, .. }) => serialized_len(actions)?,
+	};
+
+	if size > MAX_RULE_BYTES {
+		return Err!(Request(TooLarge("Push rule is too large.")));
+	}
+
+	Ok(())
 }
 
 // The deprecated mention push rules are hidden from clients as per MSC4210.

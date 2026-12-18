@@ -1,10 +1,13 @@
 use bytes::BytesMut;
 use http::StatusCode;
 use http_body_util::Full;
-use ruma::api::{
-	OutgoingResponse,
-	client::uiaa::UiaaResponse,
-	error::{ErrorBody, ErrorKind},
+use ruma::{
+	ServerName,
+	api::{
+		OutgoingResponseExt,
+		client::uiaa::UiaaResponse,
+		error::{Error as RumaError, ErrorBody, ErrorKind, StandardErrorBody},
+	},
 };
 
 use super::Error;
@@ -34,13 +37,71 @@ impl From<Error> for UiaaResponse {
 			return Self::AuthResponse(uiaainfo);
 		}
 
-		let body = ErrorBody::Standard(ruma::api::error::StandardErrorBody {
-			kind: error.kind(),
-			message: error.message(),
-		});
+		let status = match &error {
+			| _ if withheld_origin(&error).is_some() =>
+				return matrix_response(StatusCode::BAD_GATEWAY, error.client_body()),
 
-		Self::MatrixError(ruma::api::error::Error::new(error.status_code(), body))
+			// A remote's 401 reads to a client as its own session failing.
+			| Error::Federation(..) if error.status_code() == StatusCode::UNAUTHORIZED =>
+				StatusCode::BAD_REQUEST,
+
+			| _ => error.status_code(),
+		};
+
+		_ = status
+			.is_server_error()
+			.then(|| error!(?error, "request failed"));
+
+		matrix_response(status, error.client_body())
 	}
+}
+
+impl Error {
+	/// The error body a local client is answered with.
+	///
+	/// A remote's error of a kind we do not relay becomes an `M_UNKNOWN` body
+	/// naming the remote. A body kept for a client to read later withholds the
+	/// same detail the live response does.
+	#[must_use]
+	pub fn client_body(&self) -> StandardErrorBody {
+		withheld_origin(self)
+			.map(|origin| format!("Request to {origin} failed."))
+			.map(|message| StandardErrorBody::new(ErrorKind::Unknown, message))
+			.unwrap_or_else(|| StandardErrorBody::new(self.kind(), self.sanitized_message()))
+	}
+}
+
+/// The remote whose error a local client is not shown, when this is one.
+fn withheld_origin(error: &Error) -> Option<&ServerName> {
+	match error {
+		| Error::Federation(origin, remote) if !is_relayable(ruma_error_kind(remote)) =>
+			Some(origin),
+		| _ => None,
+	}
+}
+
+/// Whether a remote server's error may be repeated to a local client.
+///
+/// A remote answers only for the resource it was asked about, so a kind
+/// describing the caller's own session or this server's state is withheld: the
+/// client has no way to tell the two apart and would act on it as ours.
+fn is_relayable(kind: &ErrorKind) -> bool {
+	use ErrorKind::*;
+
+	matches!(
+		kind,
+		Forbidden
+			| NotFound
+			| UnsupportedRoomVersion
+			| IncompatibleRoomVersion(..)
+			| InviteBlocked
+			| UnableToAuthorizeJoin
+			| UnableToGrantJoin
+	)
+}
+
+fn matrix_response(status: StatusCode, body: StandardErrorBody) -> UiaaResponse {
+	UiaaResponse::MatrixError(RumaError::new(status, ErrorBody::Standard(body)))
 }
 
 pub(super) fn status_code(kind: &ErrorKind, hint: StatusCode) -> StatusCode {
@@ -59,7 +120,8 @@ pub(super) fn bad_request_code(kind: &ErrorKind) -> StatusCode {
 		| NotYetUploaded | ConnectionTimeout => StatusCode::GATEWAY_TIMEOUT,
 
 		// 502
-		| BadStatus(..) | ConnectionFailed => StatusCode::BAD_GATEWAY,
+		| BadStatus(..) | ConnectionFailed | UnstableFedProxyConnectionFailed =>
+			StatusCode::BAD_GATEWAY,
 
 		// 429
 		| LimitExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
@@ -77,29 +139,34 @@ pub(super) fn bad_request_code(kind: &ErrorKind) -> StatusCode {
 		| GuestAccessForbidden
 		| ThreepidAuthFailed
 		| UserDeactivated
+		| UserSuspended
 		| ThreepidDenied
 		| InviteBlocked
+		| CannotLeaveServerNoticeRoom
 		| WrongRoomKeysVersion { .. }
+		| ResourceLimitExceeded { .. }
+		| UnstableFedProxyDestinationDenied
+		| UnstableFedProxyPathNotAllowed
 		| Forbidden => StatusCode::FORBIDDEN,
 
 		// 401
-		| UnknownToken { .. } | MissingToken | Unauthorized => StatusCode::UNAUTHORIZED,
+		| UnknownToken { .. } | MissingToken | Unauthorized | UserLocked =>
+			StatusCode::UNAUTHORIZED,
 
 		// 400
 		| _ => StatusCode::BAD_REQUEST,
 	}
 }
 
-pub(super) fn ruma_error_message(error: &ruma::api::error::Error) -> String {
-	if let ErrorBody::Standard(ruma::api::error::StandardErrorBody { message, .. }) = &error.body
-	{
+pub(super) fn ruma_error_message(error: &RumaError) -> String {
+	if let ErrorBody::Standard(StandardErrorBody { message, .. }) = &error.body {
 		return message.clone();
 	}
 
 	format!("{error}")
 }
 
-pub(super) fn ruma_error_kind(e: &ruma::api::error::Error) -> &ErrorKind {
+pub(super) fn ruma_error_kind(e: &RumaError) -> &ErrorKind {
 	e.error_kind().unwrap_or(&ErrorKind::Unknown)
 }
 
