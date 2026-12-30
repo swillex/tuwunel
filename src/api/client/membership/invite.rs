@@ -33,33 +33,107 @@ pub(crate) async fn invite_user_route(
 		return Err!(Request(ThreepidDenied("Third party identifiers are not implemented")));
 	};
 
-	// TODO: this should be in the service, but moving it from here would run the
-	// sender's ignore-list check before the banned check, revealing the ignore
-	// state to the sending user if the recipient is banned
-	let member = services
-		.state_accessor
-		.get_member(room_id, user_id);
+	// Appservices may supply a device ID for a virtual user. That is not a
+	// device authenticated with the user's own access token.
+	let device = body
+		.sender_device
+		.as_deref()
+		.filter(|_| body.appservice_info.is_none());
 
-	let ignored = services
-		.users
-		.user_is_ignored(user_id, sender_user);
+	// Claim first so an ignore-list change also consumes the handoff.
+	let invite = async |has_history| {
+		let member = services
+			.state_accessor
+			.get_member(room_id, user_id);
+		let ignored = services
+			.users
+			.user_is_ignored(user_id, sender_user);
+		let (member, ignored) = join!(member, ignored);
+		let invite =
+			services
+				.membership
+				.invite(sender_user, user_id, room_id, reason.as_ref(), false);
+		deliver_invite(member.ok().map(|m| m.membership), ignored, has_history, invite).await
+	};
+	services
+		.timeline
+		.with_history_invite(room_id, sender_user, device, user_id, invite)
+		.await?;
 
-	let (member, ignored) = join!(member, ignored);
+	Ok(invite_user::v3::Response {})
+}
 
-	if member.is_ok_and(|member| member.membership == MembershipState::Ban) {
+async fn deliver_invite(
+	membership: Option<MembershipState>,
+	ignored: bool,
+	has_history: bool,
+	invite: impl Future<Output = Result>,
+) -> Result {
+	// The ban takes precedence, independent of the sender's ignore list.
+	if membership == Some(MembershipState::Ban) {
 		return Err!(Request(Forbidden("User is banned from this room.")));
 	}
 
 	if ignored {
-		// silently drop the invite to the recipient if they've been ignored by the
-		// sender, pretend it worked
-		return Ok(invite_user::v3::Response {});
+		// Matrix normally drops this silently. A history client must not
+		// record a successful invitation when no membership event was sent.
+		if has_history {
+			return Err!(Request(Forbidden("This operation is not permitted.")));
+		}
+		return Ok(());
 	}
 
-	services
-		.membership
-		.invite(sender_user, user_id, room_id, reason.as_ref(), false)
-		.await?;
+	invite.await
+}
 
-	Ok(invite_user::v3::Response {})
+#[cfg(test)]
+mod tests {
+	use http::StatusCode;
+	use tuwunel_core::Error;
+
+	use super::{MembershipState, deliver_invite};
+
+	fn assert_forbidden(error: Error, expected: &str) {
+		assert_eq!(error.status_code(), StatusCode::FORBIDDEN);
+		assert!(matches!(error, Error::Request(_, message, _) if message == expected));
+	}
+
+	#[tokio::test]
+	async fn history_invite_cannot_report_success_after_sender_ignores_target() {
+		for has_history in [false, true] {
+			let mut sent = false;
+			let result = deliver_invite(None, true, has_history, async {
+				sent = true;
+				Ok(())
+			})
+			.await;
+			assert!(!sent);
+			if has_history {
+				let error = result.expect_err("ignored history invite must fail");
+				assert_forbidden(error, "This operation is not permitted.");
+			} else {
+				result.expect("ordinary ignored invite is silent");
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn ban_precedes_ignore_and_allowed_invites_still_reach_membership() {
+		for has_history in [false, true] {
+			let error =
+				deliver_invite(Some(MembershipState::Ban), true, has_history, async { Ok(()) })
+					.await
+					.expect_err("banned invite");
+			assert_forbidden(error, "User is banned from this room.");
+
+			let mut sent = false;
+			deliver_invite(None, false, has_history, async {
+				sent = true;
+				Ok(())
+			})
+			.await
+			.expect("allowed invite");
+			assert!(sent);
+		}
+	}
 }

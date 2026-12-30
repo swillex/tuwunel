@@ -1,5 +1,6 @@
 mod ban;
 mod forget;
+mod history_dispatch;
 mod invite;
 mod is_joined;
 mod join;
@@ -20,6 +21,7 @@ use tuwunel_service::Services;
 pub(crate) use self::{
 	ban::ban_user_route,
 	forget::forget_room_route,
+	history_dispatch::history_dispatch_route,
 	invite::invite_user_route,
 	is_joined::is_joined_route,
 	join::{join_room_by_id_or_alias_route, join_room_by_id_route},

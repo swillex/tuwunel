@@ -15,6 +15,7 @@ mod purge;
 mod redact;
 mod related;
 mod teamsheet_direct_authorization;
+mod teamsheet_history;
 
 #[cfg(test)]
 mod tests;
@@ -82,6 +83,7 @@ use crate::test_utils::Fault;
 /// accepted timeline positions. A per-room insertion lock serializes the final
 /// mutation stage after federation and state work.
 pub struct Service {
+	history_invites: teamsheet_history::PendingInvites,
 	services: Arc<crate::services::OnceServices>,
 	db: Data,
 	/// Serializes client message sends in a room as the outermost per-room
@@ -223,6 +225,7 @@ pub struct SendGuard {
 impl crate::Service for Service {
 	fn build(args: &crate::Args<'_>) -> Result<Arc<Self>> {
 		Ok(Arc::new(Self {
+			history_invites: Default::default(),
 			services: args.services.clone(),
 			db: Data {
 				eventid_outlierpdu: args.db["eventid_outlierpdu"].clone(),

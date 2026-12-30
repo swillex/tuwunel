@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test:
-    name: Core and service tests
+    name: Core, service and client API tests
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -28,4 +28,4 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang libclang-dev liburing-dev
       - name: Run upstream and TeamSheet tests
-        run: cargo test --locked -p tuwunel_core -p tuwunel_service --lib --no-fail-fast
+        run: cargo test --locked -p tuwunel_core -p tuwunel_service -p tuwunel_api_client --lib --no-fail-fast
