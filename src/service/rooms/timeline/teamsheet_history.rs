@@ -1,6 +1,9 @@
 //! Bind a successful TeamSheet dispatch to the next matching authenticated
-//! invite. This short-lived handoff is local to one server. A restart, a
-//! different replica, or any other invite path supplies no grant.
+//! invite. A restart, a different replica, or another invite path supplies no
+//! grant. The authority enforces the original grant deadline at membership.
+
+#[cfg(test)]
+mod tests;
 
 use std::{
 	collections::HashMap,
@@ -22,25 +25,24 @@ use ruma::{
 use serde::Serialize;
 use tuwunel_core::{Err, Result, implement};
 
-use super::Service;
+use super::{RoomMutexMap, Service};
 
 const MAX_PENDING: usize = 4096;
 const MAX_AGE: Duration = Duration::from_secs(30);
+pub(super) const MAX_PARTICIPANTS: usize = 50;
 
+// The authority issues one grant per room and recipient. A renewed grant
+// can belong to a different moderator or device but occupies the same slot.
 #[derive(Clone, Eq, Hash, PartialEq)]
-struct Scope {
+struct Recipient {
 	room: OwnedRoomId,
-	actor: OwnedUserId,
-	device: OwnedDeviceId,
 	target: OwnedUserId,
 }
 
-impl Scope {
-	fn new(room: &RoomId, actor: &UserId, device: &DeviceId, target: &UserId) -> Self {
+impl Recipient {
+	fn new(room: &RoomId, target: &UserId) -> Self {
 		Self {
 			room: room.to_owned(),
-			actor: actor.to_owned(),
-			device: device.to_owned(),
 			target: target.to_owned(),
 		}
 	}
@@ -53,40 +55,165 @@ pub(super) struct Grant {
 	pub(super) history_grant_id: String,
 }
 
+struct Handoff {
+	actor: OwnedUserId,
+	grant: Grant,
+	until: Instant,
+}
+
+// A present key with no handoff is held exclusively by a dispatch or a
+// membership write. Only idle handoffs expire during a sweep.
 #[derive(Default)]
-pub(super) struct PendingInvites(Mutex<HashMap<Scope, (Instant, String)>>);
+pub(super) struct PendingInvites(Mutex<HashMap<Recipient, Option<Handoff>>>);
+
+struct Reservation<'a> {
+	pending: &'a PendingInvites,
+	recipient: Recipient,
+	on_release: Option<Handoff>,
+}
+
+// Never hold the map mutex over an await. Cancellation restores the previous
+// handoff during authorization and consumes it during membership.
+impl Drop for Reservation<'_> {
+	fn drop(&mut self) {
+		let Ok(mut slots) = self.pending.0.lock() else { return };
+		if let Some(handoff) = self.on_release.take() {
+			slots.insert(self.recipient.clone(), Some(handoff));
+		} else {
+			slots.remove(&self.recipient);
+		}
+	}
+}
 
 impl PendingInvites {
-	fn remember(&self, scope: Scope, grant: String, now: Instant) -> bool {
-		let Ok(mut entries) = self.0.lock() else { return false };
-		entries.retain(|_, (until, _)| *until > now);
-		if entries.len() >= MAX_PENDING || entries.contains_key(&scope) {
-			return false;
+	fn reserve(
+		&self,
+		recipient: Recipient,
+		grant: &Grant,
+		participants: &[OwnedUserId],
+		now: Instant,
+	) -> Option<Reservation<'_>> {
+		let mut slots = self.0.lock().ok()?;
+		slots.retain(|_, slot| slot.as_ref().is_none_or(|h| h.until > now));
+		match slots.get(&recipient) {
+			| Some(None) => return None,
+			| Some(Some(old)) if old.grant.history_grant_id == grant.history_grant_id =>
+				return None,
+			| None if slots.len() >= MAX_PENDING => return None,
+			| _ => {},
 		}
-		entries.insert(scope, (now + MAX_AGE, grant));
-		true
+
+		// Count distinct pending recipients, including claimed invites waiting
+		// for the room lock. A committed invite may already be in participants.
+		let others = slots
+			.keys()
+			.filter(|key| {
+				key.room == recipient.room
+					&& key.target != recipient.target
+					&& !participants.contains(&key.target)
+			})
+			.count();
+		if participants.len().saturating_add(others) >= MAX_PARTICIPANTS {
+			return None;
+		}
+		let on_release = slots.insert(recipient.clone(), None).flatten();
+		Some(Reservation { pending: self, recipient, on_release })
 	}
 
-	fn claim(&self, scope: Scope, now: Instant) -> Option<(Scope, String)> {
-		let (until, grant) = self.0.lock().ok()?.remove(&scope)?;
-		(until > now).then_some((scope, grant))
+	// The caller holds the room state lock from the participant read through
+	// publication. Reserve before polling the one-shot authority callback.
+	pub(super) async fn dispatch(
+		&self,
+		room: &RoomId,
+		actor: &UserId,
+		target: &UserId,
+		grant: &Grant,
+		participants: &[OwnedUserId],
+		authorize: impl Future<Output = Result> + Send,
+	) -> Result {
+		let now = Instant::now();
+		let Some(mut slot) = self.reserve(Recipient::new(room, target), grant, participants, now)
+		else {
+			return Err!(Request(Forbidden("This operation is not permitted.")));
+		};
+		let Some(until) = now.checked_add(MAX_AGE) else {
+			return Err!(Request(Forbidden("This operation is not permitted.")));
+		};
+		authorize.await?;
+		if Instant::now() >= until {
+			return Err!(Request(Forbidden("This operation is not permitted.")));
+		}
+		slot.on_release = Some(Handoff {
+			actor: actor.to_owned(),
+			grant: grant.clone(),
+			until,
+		});
+		Ok(())
+	}
+
+	fn claim(
+		&self,
+		recipient: &Recipient,
+		actor: &UserId,
+		device: &DeviceId,
+		now: Instant,
+	) -> Option<(Reservation<'_>, Handoff)> {
+		let mut slots = self.0.lock().ok()?;
+		let slot = slots.get_mut(recipient)?;
+		let binding = slot.as_ref()?;
+		if binding.until <= now
+			|| binding.actor != actor
+			|| binding.grant.actor_device_id != device
+		{
+			return None;
+		}
+		let binding = slot.take()?;
+		let hold = Reservation {
+			pending: self,
+			recipient: recipient.clone(),
+			on_release: None,
+		};
+		Some((hold, binding))
+	}
+
+	async fn with_invite<F>(
+		&self,
+		rooms: &RoomMutexMap,
+		recipient: Recipient,
+		actor: &UserId,
+		device: Option<&DeviceId>,
+		invite: impl FnOnce(bool) -> F + Send,
+	) -> Result
+	where
+		F: Future<Output = Result> + Send,
+	{
+		// Wait for an overlapping dispatch to publish its approval or restore
+		// the previous binding on denial. Membership takes this lock again.
+		let claim = if let Some(device) = device {
+			let _lock = rooms.lock(&*recipient.room).await;
+			self.claim(&recipient, actor, device, Instant::now())
+		} else {
+			None
+		};
+		let Some((_hold, binding)) = claim else {
+			return INVITE.scope(None, invite(false)).await;
+		};
+		INVITE
+			.scope(Some((recipient, binding)), invite(true))
+			.await
 	}
 }
 
 tokio::task_local! {
-	static INVITE: Option<(Scope, String)>;
+	static INVITE: Option<(Recipient, Handoff)>;
 }
 
 pub(super) fn current_grant(room: &RoomId, actor: &UserId, target: &UserId) -> Option<Grant> {
 	INVITE
 		.try_with(|entry| {
-			let (scope, grant) = entry.as_ref()?;
-			(scope.room == room && scope.actor == actor && scope.target == target).then(|| {
-				Grant {
-					actor_device_id: scope.device.clone(),
-					history_grant_id: grant.clone(),
-				}
-			})
+			let (recipient, binding) = entry.as_ref()?;
+			(recipient.room == room && binding.actor == actor && recipient.target == target)
+				.then(|| binding.grant.clone())
 		})
 		.ok()
 		.flatten()
@@ -94,19 +221,27 @@ pub(super) fn current_grant(room: &RoomId, actor: &UserId, target: &UserId) -> O
 
 /// Keep the binding local to the request and out of Matrix event JSON.
 #[implement(Service)]
-pub async fn with_history_invite(
+pub async fn with_history_invite<Invite, F>(
 	&self,
 	room: &RoomId,
 	actor: &UserId,
 	device: Option<&DeviceId>,
 	target: &UserId,
-	invite: impl Future<Output = Result<()>> + Send,
-) -> Result {
-	let entry = device.and_then(|device| {
-		self.history_invites
-			.claim(Scope::new(room, actor, device, target), Instant::now())
-	});
-	INVITE.scope(entry, invite).await
+	invite: Invite,
+) -> Result
+where
+	Invite: FnOnce(bool) -> F + Send,
+	F: Future<Output = Result> + Send,
+{
+	self.history_invites
+		.with_invite(
+			&self.services.state.mutex,
+			Recipient::new(room, target),
+			actor,
+			device,
+			invite,
+		)
+		.await
 }
 
 /// Verify current room state and ask the configured TeamSheet authority
@@ -146,27 +281,14 @@ pub async fn authorize_history_dispatch(
 		return Err!(Request(Forbidden("This operation is not permitted.")));
 	}
 
-	let scope = Scope::new(room, actor, device, target);
 	let grant = Grant {
 		actor_device_id: device.to_owned(),
 		history_grant_id: grant_id.to_owned(),
 	};
-	let started = Instant::now();
 	self.request_history_dispatch(room, actor, target, &grant)
-		.await?;
-	drop(lock);
-	if started.elapsed() >= MAX_AGE
-		|| !self
-			.history_invites
-			.remember(scope, grant.history_grant_id, started)
-	{
-		return Err!(Request(Forbidden("This operation is not permitted.")));
-	}
-	Ok(())
+		.await
 }
 
-// Both history callbacks hold the current room state lock. Check explicit
-// state each time, without the defaults used to display ordinary rooms.
 #[implement(Service)]
 pub(super) async fn require_history_room(
 	&self,
@@ -181,6 +303,14 @@ pub(super) async fn require_history_room(
 	{
 		return Err!(Request(Forbidden("This operation is not permitted.")));
 	}
+	self.require_history_state(room).await
+}
+
+// Dispatch, invitation and acceptance each hold the state lock. Require
+// explicit live state without falling back to room display defaults.
+#[implement(Service)]
+pub(super) async fn require_history_state(&self, room: &RoomId) -> Result {
+	let s = &self.services;
 	let visibility: RoomHistoryVisibilityEventContent = s
 		.state_accessor
 		.room_state_get_content(room, &StateEventType::RoomHistoryVisibility, "")
@@ -189,90 +319,20 @@ pub(super) async fn require_history_room(
 		.state_accessor
 		.room_state_get_content(room, &StateEventType::RoomJoinRules, "")
 		.await?;
-	if visibility.history_visibility != HistoryVisibility::Shared
-		|| rules.join_rule != JoinRule::Invite
-		|| s.state_accessor.get_room_encryption(room).await?
-			!= EventEncryptionAlgorithm::MegolmV1AesSha2
+	let algorithm = s.state_accessor.get_room_encryption(room).await?;
+	check_history_state(&visibility.history_visibility, &rules.join_rule, &algorithm)
+}
+
+fn check_history_state(
+	visibility: &HistoryVisibility,
+	rule: &JoinRule,
+	algorithm: &EventEncryptionAlgorithm,
+) -> Result {
+	if *visibility != HistoryVisibility::Shared
+		|| *rule != JoinRule::Invite
+		|| *algorithm != EventEncryptionAlgorithm::MegolmV1AesSha2
 	{
 		return Err!(Request(Forbidden("This operation is not permitted.")));
 	}
 	Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-	use std::time::Instant;
-
-	use ruma::{OwnedDeviceId, owned_room_id, owned_user_id};
-
-	use super::{INVITE, MAX_AGE, PendingInvites, Scope, current_grant};
-
-	fn scope() -> Scope {
-		Scope {
-			room: owned_room_id!("!event:example.org"),
-			actor: owned_user_id!("@actor:example.org"),
-			device: OwnedDeviceId::from("PHONE"),
-			target: owned_user_id!("@reader:example.org"),
-		}
-	}
-
-	#[test]
-	fn history_invites_are_exact_single_use_and_expire_on_restart_or_deadline() {
-		let pending = PendingInvites::default();
-		let now = Instant::now();
-		let key = scope();
-		assert!(pending.remember(key.clone(), "first".into(), now));
-		assert!(!pending.remember(key.clone(), "second".into(), now));
-		for wrong in [
-			Scope {
-				device: OwnedDeviceId::from("OTHER"),
-				..scope()
-			},
-			Scope {
-				room: owned_room_id!("!another:example.org"),
-				..scope()
-			},
-			Scope {
-				actor: owned_user_id!("@other:example.org"),
-				..scope()
-			},
-			Scope {
-				target: owned_user_id!("@other:example.org"),
-				..scope()
-			},
-		] {
-			assert!(pending.claim(wrong, now).is_none());
-		}
-		assert!(
-			PendingInvites::default()
-				.claim(key.clone(), now)
-				.is_none()
-		);
-		assert_eq!(pending.claim(key.clone(), now).unwrap().1, "first");
-		assert!(pending.claim(key.clone(), now).is_none());
-		assert!(pending.remember(key.clone(), "next".into(), now));
-		assert!(pending.claim(key, now + MAX_AGE).is_none());
-	}
-
-	#[tokio::test]
-	async fn history_grant_stays_with_the_authenticated_invite_future() {
-		let key = scope();
-		let read = || current_grant(&key.room, &key.actor, &key.target);
-		assert!(read().is_none());
-		let granted = INVITE.scope(Some((scope(), "grant".into())), async {
-			tokio::task::yield_now().await;
-			let grant = read().expect("matching context");
-			assert_eq!(grant.actor_device_id.as_str(), "PHONE");
-			assert_eq!(grant.history_grant_id, "grant");
-			assert!(current_grant(&key.room, &key.target, &key.actor).is_none());
-			assert!(
-				current_grant(&owned_room_id!("!other:example.org"), &key.actor, &key.target)
-					.is_none()
-			);
-		});
-		tokio::join!(granted, async {
-			assert!(read().is_none());
-		});
-		assert!(read().is_none());
-	}
 }

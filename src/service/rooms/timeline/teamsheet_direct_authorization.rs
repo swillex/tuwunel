@@ -21,7 +21,7 @@ use tuwunel_matrix::{event::Event, pdu::PduEvent};
 
 use super::{
 	Service,
-	teamsheet_history::{Grant, current_grant},
+	teamsheet_history::{Grant, MAX_PARTICIPANTS, current_grant},
 };
 use crate::client::read_response_capped;
 
@@ -29,7 +29,7 @@ const RESPONSE_LIMIT: usize = 4096;
 
 // The acceptance callback includes the new member. Reserve that slot
 // during both dispatch and membership authorization.
-fn has_history_capacity(existing: usize) -> bool { existing < 50 }
+fn has_history_capacity(existing: usize) -> bool { existing < MAX_PARTICIPANTS }
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,8 +64,17 @@ struct AuthorizationPayload<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AuthorizationResponse {
 	allowed: bool,
+	policy_version: Option<String>,
+}
+
+impl AuthorizationResponse {
+	fn requires_history_state(&self, action: DirectAction) -> bool {
+		matches!(action, DirectAction::Accept)
+			&& self.policy_version.as_deref() == Some("event-history/v1")
+	}
 }
 
 #[implement(Service)]
@@ -82,7 +91,7 @@ pub(super) async fn enforce_teamsheet_direct_authorization(&self, pdu: &PduEvent
 		} else {
 			Ok(())
 		};
-	};
+	}
 
 	let Some(context) = self.direct_authorization_context(pdu).await? else {
 		return Ok(());
@@ -95,7 +104,7 @@ pub(super) async fn enforce_teamsheet_direct_authorization(&self, pdu: &PduEvent
 			.and_then(|target| current_grant(pdu.room_id(), pdu.sender(), target)),
 		| _ => None,
 	};
-	self.authorize_context(pdu.room_id(), pdu.sender(), context, grant.as_ref())
+	self.authorize_context(pdu.room_id(), pdu.sender(), &context, grant.as_ref())
 		.await
 }
 
@@ -118,7 +127,9 @@ pub(super) async fn request_history_dispatch(
 		subject: Some(target.to_owned()),
 		participants,
 	};
-	self.authorize_context(room_id, sender, context, Some(grant))
+	let authorize = self.authorize_context(room_id, sender, &context, Some(grant));
+	self.history_invites
+		.dispatch(room_id, sender, target, grant, &context.participants, authorize)
 		.await
 }
 
@@ -127,7 +138,7 @@ async fn authorize_context(
 	&self,
 	room_id: &RoomId,
 	sender: &UserId,
-	context: AuthorizationContext,
+	context: &AuthorizationContext,
 	grant: Option<&Grant>,
 ) -> Result {
 	if grant.is_some() {
@@ -163,7 +174,7 @@ async fn authorize_context(
 		correlation_id: &nonce,
 		grant,
 	};
-	let allowed = request_authorization(
+	let Some(approval) = request_authorization(
 		&self.services.client.teamsheet_authorization,
 		callback,
 		secret,
@@ -172,15 +183,21 @@ async fn authorize_context(
 		&payload,
 		Duration::from_millis(config.teamsheet_direct_authorization_timeout_ms),
 	)
-	.await;
-
-	if !allowed {
+	.await
+	else {
 		warn!(
 			%room_id,
 			action = ?context.action,
 			"TeamSheet direct authorization denied or unavailable"
 		);
 		return Err!(Request(Forbidden("This operation is not permitted.")));
+	};
+
+	// The callback checks eligibility, but room state may have changed since
+	// the invitation. Recheck it under the join's state lock, even when the
+	// inviter has left and there is no counterparty or grant.
+	if approval.requires_history_state(context.action) {
+		self.require_history_state(room_id).await?;
 	}
 
 	Ok(())
@@ -194,10 +211,8 @@ async fn request_authorization(
 	nonce: &str,
 	payload: &AuthorizationPayload<'_>,
 	request_timeout: Duration,
-) -> bool {
-	let Ok(body) = serde_json::to_vec(payload) else {
-		return false;
-	};
+) -> Option<AuthorizationResponse> {
+	let body = serde_json::to_vec(payload).ok()?;
 	let signature = hmac_signature(secret, timestamp, nonce, &body);
 	let request = async {
 		let response = client
@@ -218,14 +233,13 @@ async fn request_authorization(
 			.ok()?;
 		serde_json::from_slice::<AuthorizationResponse>(&body)
 			.ok()
-			.map(|response| response.allowed)
+			.filter(|response| response.allowed)
 	};
 
 	timeout(request_timeout, request)
 		.await
 		.ok()
 		.flatten()
-		.unwrap_or(false)
 }
 
 #[implement(Service)]
@@ -407,8 +421,8 @@ mod tests {
 	use url::Url;
 
 	use super::{
-		AuthorizationPayload, DirectAction, hmac_signature, random_uuid_v4,
-		request_authorization, room_context, self_join_context,
+		AuthorizationContext, AuthorizationPayload, AuthorizationResponse, DirectAction,
+		hmac_signature, random_uuid_v4, request_authorization, room_context, self_join_context,
 	};
 
 	const SECRET: &str = "test-secret-with-at-least-32-characters";
@@ -521,12 +535,123 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn a_changed_room_blocks_an_approved_join_until_policy_is_restored()
+	-> tuwunel_core::Result {
+		use ruma::{
+			events::room::{
+				encryption::RoomEncryptionEventContent,
+				history_visibility::{HistoryVisibility, RoomHistoryVisibilityEventContent},
+				member::MembershipState,
+			},
+			room_id, user_id,
+		};
+		use tuwunel_core::config::Figment;
+		use tuwunel_matrix::pdu::PduBuilder;
+
+		use crate::test_utils::{fixture, invite_only, membership};
+
+		let callback = mock_response(
+			200,
+			r#"{"allowed":true,"policyVersion":"event-history/v1"}"#,
+			Duration::ZERO,
+			None,
+		)
+		.await;
+		let config = Figment::new()
+			.merge(("teamsheet_direct_authorization_url", callback.as_str()))
+			.merge(("teamsheet_direct_authorization_secret", SECRET))
+			.merge(("teamsheet_direct_authorization_required", true))
+			.merge(("teamsheet_direct_authorization_insecure_local", true));
+		let Some(fixture) = fixture(config).await? else { return Ok(()) };
+		let services = &fixture.services;
+		let room = room_id!("!history:localhost");
+		let creator = user_id!("@creator:localhost");
+		let member = user_id!("@member:localhost");
+		let lock = services.state.mutex.lock(room).await;
+		invite_only(services, room, creator, &lock).await?;
+		let visibility =
+			|value| PduBuilder::state("", &RoomHistoryVisibilityEventContent::new(value));
+		let write = |pdu| {
+			services
+				.timeline
+				.build_and_append_pdu(pdu, creator, room, &lock)
+		};
+		write(PduBuilder::state("", &RoomEncryptionEventContent::with_recommended_defaults()))
+			.await?;
+		write(visibility(HistoryVisibility::Shared)).await?;
+		write(membership(member, MembershipState::Invite)).await?;
+		write(visibility(HistoryVisibility::Joined)).await?;
+
+		let join = || {
+			services.timeline.build_and_append_pdu(
+				membership(member, MembershipState::Join),
+				member,
+				room,
+				&lock,
+			)
+		};
+		let denied = join()
+			.await
+			.expect_err("changed room must refuse acceptance");
+		assert_eq!(denied.status_code(), http::StatusCode::FORBIDDEN);
+		assert!(
+			services
+				.state_cache
+				.try_is_invited(member, room)
+				.await?
+		);
+		assert!(!services.state_cache.is_joined(member, room).await);
+
+		write(visibility(HistoryVisibility::Shared)).await?;
+		join().await?;
+		assert!(services.state_cache.is_joined(member, room).await);
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn enrolled_acceptance_requires_live_state_even_after_the_inviter_leaves() {
+		let target = owned_user_id!("@member:example.org");
+		let inviter = owned_user_id!("@inviter:example.org");
+		for participants in
+			[HashSet::from([target.clone(), inviter]), HashSet::from([target.clone()])]
+		{
+			let context =
+				self_join_context(&participants, &target, participants.len() == 1).expect("join");
+			let callback = mock_response(
+				200,
+				r#"{"allowed":true,"policyVersion":"event-history/v1"}"#,
+				Duration::ZERO,
+				None,
+			)
+			.await;
+			let approval = authorize_action(callback, Duration::from_secs(1), &target, &context)
+				.await
+				.expect("approved accept");
+			assert!(approval.requires_history_state(context.action));
+			assert!(!approval.requires_history_state(DirectAction::Send));
+		}
+	}
+
+	#[test]
+	fn ordinary_acceptance_does_not_apply_the_history_room_policy() {
+		for body in
+			[r#"{"allowed":true}"#, r#"{"allowed":true,"policyVersion":"managed-room/v1"}"#]
+		{
+			let approval: AuthorizationResponse =
+				serde_json::from_str(body).expect("ordinary approval");
+			assert!(!approval.requires_history_state(DirectAction::Accept));
+		}
+	}
+
+	#[tokio::test]
 	async fn callback_allows_only_an_explicit_well_formed_allow_response() {
 		let callback = mock_response(200, "{\"allowed\":true}", Duration::ZERO, None).await;
 		assert!(authorize(callback, Duration::from_secs(1)).await);
 
 		for (status, body) in [
 			(200, "{\"allowed\":false}"),
+			(200, r#"{"allowed":false,"policyVersion":"event-history/v1"}"#),
+			(200, r#"{"allowed":true,"policyVersion":42}"#),
 			(200, "{\"allowed\":\"yes\"}"),
 			(401, "{\"allowed\":true}"),
 			(503, "{\"allowed\":true}"),
@@ -555,13 +680,28 @@ mod tests {
 	async fn authorize(callback: Url, request_timeout: Duration) -> bool {
 		let actor = owned_user_id!("@actor:example.org");
 		let subject = owned_user_id!("@subject:example.org");
-		let room = owned_room_id!("!direct:example.org");
-		let participants = [actor.clone(), subject.clone()];
-		let payload = AuthorizationPayload {
-			actor_matrix_user_id: actor.as_ref(),
-			subject_matrix_user_id: Some(subject.as_ref()),
-			participant_matrix_user_ids: &participants,
+		let context = AuthorizationContext {
 			action: DirectAction::Send,
+			subject: Some(subject.clone()),
+			participants: vec![actor.clone(), subject],
+		};
+		authorize_action(callback, request_timeout, &actor, &context)
+			.await
+			.is_some()
+	}
+
+	async fn authorize_action(
+		callback: Url,
+		request_timeout: Duration,
+		actor: &ruma::UserId,
+		context: &AuthorizationContext,
+	) -> Option<AuthorizationResponse> {
+		let room = owned_room_id!("!direct:example.org");
+		let payload = AuthorizationPayload {
+			actor_matrix_user_id: actor,
+			subject_matrix_user_id: context.subject.as_deref(),
+			participant_matrix_user_ids: &context.participants,
+			action: context.action,
 			room_id: room.as_ref(),
 			correlation_id: NONCE,
 			grant: None,
@@ -597,16 +737,6 @@ mod tests {
 		let body = body.to_owned();
 		let location = location.map(ToOwned::to_owned);
 		tokio::spawn(async move {
-			let (mut stream, _) = listener
-				.accept()
-				.await
-				.expect("test callback accepts");
-			let mut request = [0_u8; 1];
-			stream
-				.read_exact(&mut request)
-				.await
-				.expect("test callback reads request");
-			sleep(delay).await;
 			let reason = if status == 200 { "OK" } else { "Response" };
 			let location = location
 				.map(|value| format!("Location: {value}\r\n"))
@@ -616,8 +746,15 @@ mod tests {
 				 application/json\r\n{location}Connection: close\r\n\r\n{body}",
 				body.len()
 			);
-			match stream.write_all(response.as_bytes()).await {
-				| Ok(()) | Err(_) => {},
+			while let Ok((mut stream, _)) = listener.accept().await {
+				let mut request = [0_u8; 4096];
+				if let Ok(1..) = stream.read(&mut request).await {
+					sleep(delay).await;
+					// Timeout tests can close the client before the response.
+					match stream.write_all(response.as_bytes()).await {
+						| Ok(()) | Err(_) => {},
+					}
+				}
 			}
 		});
 		Url::parse(&format!("http://{address}/")).expect("test callback URL parses")

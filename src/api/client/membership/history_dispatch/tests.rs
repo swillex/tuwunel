@@ -44,7 +44,7 @@ fn dispatch_requires_authenticated_post_with_named_identifiers() {
 	requires_access_token::<Request>();
 	assert!(Request::PATH_BUILDER.all_paths().eq([PATH]));
 	assert!(Request::RATE_LIMITED);
-	assert!(parse(Method::GET, &payload()).is_err());
+	parse(Method::GET, &payload()).expect_err("GET must fail");
 
 	let body = parse(Method::POST, &payload()).expect("valid dispatch");
 	assert_eq!(body.room_id.as_str(), "!room:matrix.test");
@@ -58,7 +58,7 @@ fn dispatch_rejects_actor_overrides_and_invalid_identifiers() {
 	for key in ["actorDeviceId", "actorMatrixUserId", "accessToken", "extra"] {
 		let mut value = payload();
 		value[key] = json!("unexpected");
-		assert!(parse(Method::POST, &value).is_err());
+		parse(Method::POST, &value).expect_err("unexpected field");
 	}
 	for (key, replacement) in [
 		("roomId", "room"),
@@ -71,7 +71,7 @@ fn dispatch_rejects_actor_overrides_and_invalid_identifiers() {
 	] {
 		let mut value = payload();
 		value[key] = json!(replacement);
-		assert!(parse(Method::POST, &value).is_err());
+		parse(Method::POST, &value).expect_err("invalid identifier");
 	}
 	for value in [
 		json!({}),
@@ -79,7 +79,7 @@ fn dispatch_rejects_actor_overrides_and_invalid_identifiers() {
 		json!(["!room:matrix.test", "@guest:matrix.test", GRANT]),
 		json!({"roomId":"!room:matrix.test", "targetMatrixUserId":"@guest:matrix.test"}),
 	] {
-		assert!(parse(Method::POST, &value).is_err());
+		parse(Method::POST, &value).expect_err("invalid request shape");
 	}
 }
 
@@ -95,7 +95,7 @@ fn dispatch_rejects_missing_and_appservice_devices() {
 		json_body: None,
 		rate_limit_ip: Err("No client address in this fixture."),
 	};
-	assert!(authenticated_device(&request).is_err());
+	authenticated_device(&request).expect_err("missing device");
 	request.sender_device = Some("device".into());
 	assert_eq!(
 		authenticated_device(&request)
@@ -119,7 +119,7 @@ fn dispatch_rejects_missing_and_appservice_devices() {
 		RegistrationInfo::new(registration, server_name!("matrix.test"))
 			.expect("valid registration"),
 	);
-	assert!(authenticated_device(&request).is_err());
+	authenticated_device(&request).expect_err("appservice device");
 }
 
 #[test]
