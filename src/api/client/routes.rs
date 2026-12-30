@@ -194,6 +194,7 @@ fn register_client_room_routes(router: Router<State>) -> Router<State> {
 		.ruma_route(&client::kick_user_route)
 		.ruma_route(&client::ban_user_route)
 		.ruma_route(&client::unban_user_route)
+		.ruma_route(&client::history_dispatch_route)
 		.ruma_route(&client::invite_user_route)
 		.ruma_route(&client::set_room_visibility_route)
 		.ruma_route(&client::get_room_visibility_route)

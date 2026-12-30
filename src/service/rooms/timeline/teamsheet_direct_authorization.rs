@@ -8,7 +8,7 @@ use aws_lc_rs::hmac;
 use futures::{TryStreamExt, future::try_join};
 use reqwest::StatusCode;
 use ruma::{
-	OwnedUserId, UserId,
+	OwnedUserId, RoomId, UserId,
 	events::{
 		TimelineEventType,
 		room::member::{MembershipState, RoomMemberEventContent},
@@ -19,14 +19,22 @@ use tokio::time::timeout;
 use tuwunel_core::{Err, Result, implement, warn};
 use tuwunel_matrix::{event::Event, pdu::PduEvent};
 
-use super::Service;
+use super::{
+	Service,
+	teamsheet_history::{Grant, current_grant},
+};
 use crate::client::read_response_capped;
 
 const RESPONSE_LIMIT: usize = 4096;
 
+// The acceptance callback includes the new member. Reserve that slot
+// during both dispatch and membership authorization.
+fn has_history_capacity(existing: usize) -> bool { existing < 50 }
+
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum DirectAction {
+	HistoryDispatch,
 	CreateRoom,
 	Invite,
 	Accept,
@@ -49,8 +57,10 @@ struct AuthorizationPayload<'a> {
 	subject_matrix_user_id: Option<&'a UserId>,
 	participant_matrix_user_ids: &'a [OwnedUserId],
 	action: DirectAction,
-	room_id: &'a ruma::RoomId,
+	room_id: &'a RoomId,
 	correlation_id: &'a str,
+	#[serde(flatten, skip_serializing_if = "Option::is_none")]
+	grant: Option<&'a Grant>,
 }
 
 #[derive(Deserialize)]
@@ -66,7 +76,7 @@ pub(super) async fn enforce_teamsheet_direct_authorization(&self, pdu: &PduEvent
 		.teamsheet_direct_authorization_secret
 		.as_deref();
 
-	let (Some(callback), Some(secret)) = (callback, secret) else {
+	if callback.is_none() || secret.is_none() {
 		return if config.teamsheet_direct_authorization_required {
 			Err!(Request(Forbidden("This operation is not permitted.")))
 		} else {
@@ -78,18 +88,80 @@ pub(super) async fn enforce_teamsheet_direct_authorization(&self, pdu: &PduEvent
 		return Ok(());
 	};
 
+	let grant = match context.action {
+		| DirectAction::Invite | DirectAction::CreateRoom => context
+			.subject
+			.as_deref()
+			.and_then(|target| current_grant(pdu.room_id(), pdu.sender(), target)),
+		| _ => None,
+	};
+	self.authorize_context(pdu.room_id(), pdu.sender(), context, grant.as_ref())
+		.await
+}
+
+#[implement(Service)]
+pub(super) async fn request_history_dispatch(
+	&self,
+	room_id: &RoomId,
+	sender: &UserId,
+	target: &UserId,
+	grant: &Grant,
+) -> Result {
+	let participants = self.authorization_participants(room_id).await?;
+	if !participants.contains(sender) || participants.contains(target) {
+		return Err!(Request(Forbidden("This operation is not permitted.")));
+	}
+	let mut participants: Vec<_> = participants.into_iter().collect();
+	participants.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+	let context = AuthorizationContext {
+		action: DirectAction::HistoryDispatch,
+		subject: Some(target.to_owned()),
+		participants,
+	};
+	self.authorize_context(room_id, sender, context, Some(grant))
+		.await
+}
+
+#[implement(Service)]
+async fn authorize_context(
+	&self,
+	room_id: &RoomId,
+	sender: &UserId,
+	context: AuthorizationContext,
+	grant: Option<&Grant>,
+) -> Result {
+	if grant.is_some() {
+		if !has_history_capacity(context.participants.len()) {
+			return Err!(Request(Forbidden("This operation is not permitted.")));
+		}
+		let Some(target) = context.subject.as_deref() else {
+			return Err!(Request(Forbidden("This operation is not permitted.")));
+		};
+		self.require_history_room(room_id, sender, target)
+			.await?;
+	}
+	let config = &self.services.server.config;
+	let (Some(callback), Some(secret)) = (
+		config.teamsheet_direct_authorization_url.as_ref(),
+		config
+			.teamsheet_direct_authorization_secret
+			.as_deref(),
+	) else {
+		return Err!(Request(Forbidden("This operation is not permitted.")));
+	};
 	let timestamp = SystemTime::now()
 		.duration_since(UNIX_EPOCH)
 		.map_or(0, |duration| duration.as_secs())
 		.to_string();
 	let nonce = random_uuid_v4();
 	let payload = AuthorizationPayload {
-		actor_matrix_user_id: pdu.sender(),
+		actor_matrix_user_id: sender,
 		subject_matrix_user_id: context.subject.as_deref(),
 		participant_matrix_user_ids: &context.participants,
 		action: context.action,
-		room_id: pdu.room_id(),
+		room_id,
 		correlation_id: &nonce,
+		grant,
 	};
 	let allowed = request_authorization(
 		&self.services.client.teamsheet_authorization,
@@ -104,7 +176,7 @@ pub(super) async fn enforce_teamsheet_direct_authorization(&self, pdu: &PduEvent
 
 	if !allowed {
 		warn!(
-			room_id = %pdu.room_id(),
+			%room_id,
 			action = ?context.action,
 			"TeamSheet direct authorization denied or unavailable"
 		);
@@ -157,23 +229,16 @@ async fn request_authorization(
 }
 
 #[implement(Service)]
-async fn direct_authorization_context(
-	&self,
-	pdu: &PduEvent,
-) -> Result<Option<AuthorizationContext>> {
-	if !self.services.globals.user_is_local(pdu.sender()) {
-		return Ok(None);
-	}
-
+async fn authorization_participants(&self, room_id: &RoomId) -> Result<HashSet<OwnedUserId>> {
 	let (joined, invited) = try_join(
 		self.services
 			.state_cache
-			.room_members_checked(pdu.room_id())
+			.room_members_checked(room_id)
 			.map_ok(ToOwned::to_owned)
 			.try_collect::<Vec<_>>(),
 		self.services
 			.state_cache
-			.room_members_invited_checked(pdu.room_id())
+			.room_members_invited_checked(room_id)
 			.map_ok(ToOwned::to_owned)
 			.try_collect::<Vec<_>>(),
 	)
@@ -182,6 +247,21 @@ async fn direct_authorization_context(
 		.into_iter()
 		.chain(invited)
 		.collect::<HashSet<_>>();
+	Ok(participants)
+}
+
+#[implement(Service)]
+async fn direct_authorization_context(
+	&self,
+	pdu: &PduEvent,
+) -> Result<Option<AuthorizationContext>> {
+	if !self.services.globals.user_is_local(pdu.sender()) {
+		return Ok(None);
+	}
+
+	let participants = self
+		.authorization_participants(pdu.room_id())
+		.await?;
 	let sorted_participants = || {
 		let mut values = participants.iter().cloned().collect::<Vec<_>>();
 		values.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
@@ -211,7 +291,14 @@ async fn direct_authorization_context(
 				}))
 			},
 			| MembershipState::Join if target == pdu.sender() => {
-				Ok(self_join_context(&participants, target.as_ref()))
+				let sole_invitee = participants.len() == 1
+					&& participants.contains(&target)
+					&& self
+						.services
+						.state_cache
+						.try_is_invited(&target, pdu.room_id())
+						.await?;
+				Ok(self_join_context(&participants, target.as_ref(), sole_invitee))
 			},
 			| _ => Ok(None),
 		};
@@ -232,7 +319,17 @@ async fn direct_authorization_context(
 fn self_join_context(
 	participants: &HashSet<OwnedUserId>,
 	target: &UserId,
+	sole_invitee: bool,
 ) -> Option<AuthorizationContext> {
+	// The inviter may have left. The remaining invitation still requires
+	// acceptance authorization, unlike a creator's initial self-join.
+	if sole_invitee {
+		return Some(AuthorizationContext {
+			action: DirectAction::Accept,
+			subject: None,
+			participants: vec![target.to_owned()],
+		});
+	}
 	let mut proposed = participants.clone();
 	proposed.insert(target.to_owned());
 	room_context(&proposed, target, DirectAction::Accept)
@@ -319,6 +416,12 @@ mod tests {
 	const NONCE: &str = "63fdb10e-640d-4494-b3b8-87de52f13875";
 
 	#[test]
+	fn a_history_invitation_reserves_space_for_the_joiner() {
+		assert!(super::has_history_capacity(49));
+		assert!(!super::has_history_capacity(50));
+	}
+
+	#[test]
 	fn exact_two_person_state_selects_the_authoritative_counterparty() {
 		let participants: HashSet<OwnedUserId> =
 			[owned_user_id!("@actor:example.org"), owned_user_id!("@subject:example.org")].into();
@@ -366,14 +469,26 @@ mod tests {
 		let existing = owned_user_id!("@member:example.org");
 		let joining = owned_user_id!("@intruder:example.org");
 		let existing_participants: HashSet<OwnedUserId> = [existing].into();
-		let context = self_join_context(&existing_participants, joining.as_ref())
+		let context = self_join_context(&existing_participants, joining.as_ref(), false)
 			.expect("a join into an occupied room must be authorized");
 
 		assert_eq!(context.subject, Some(owned_user_id!("@member:example.org")));
-		assert_eq!(
-			context.participants,
-			vec![owned_user_id!("@intruder:example.org"), owned_user_id!("@member:example.org"),]
-		);
+		assert_eq!(context.participants, vec![
+			owned_user_id!("@intruder:example.org"),
+			owned_user_id!("@member:example.org"),
+		]);
+	}
+
+	#[test]
+	fn a_sole_invitee_still_needs_acceptance_authorization() {
+		let target = owned_user_id!("@member:example.org");
+		assert!(self_join_context(&HashSet::new(), &target, false).is_none());
+		let participants = [target.clone()].into();
+		assert!(self_join_context(&participants, &target, false).is_none());
+		let context = self_join_context(&participants, &target, true).expect("pending invite");
+		assert!(matches!(context.action, DirectAction::Accept));
+		assert!(context.subject.is_none());
+		assert_eq!(context.participants, vec![target]);
 	}
 
 	#[test]
@@ -449,6 +564,7 @@ mod tests {
 			action: DirectAction::Send,
 			room_id: room.as_ref(),
 			correlation_id: NONCE,
+			grant: None,
 		};
 		let client = reqwest::Client::builder()
 			.redirect(redirect::Policy::none())

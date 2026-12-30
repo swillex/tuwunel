@@ -56,9 +56,19 @@ pub(crate) async fn invite_user_route(
 		return Ok(invite_user::v3::Response {});
 	}
 
+	// Appservices may supply a device ID for a virtual user. That is not a
+	// device authenticated with the user's own access token.
+	let device = body
+		.sender_device
+		.as_deref()
+		.filter(|_| body.appservice_info.is_none());
+	let invite =
+		services
+			.membership
+			.invite(sender_user, user_id, room_id, reason.as_ref(), false);
 	services
-		.membership
-		.invite(sender_user, user_id, room_id, reason.as_ref(), false)
+		.timeline
+		.with_history_invite(room_id, sender_user, device, user_id, invite)
 		.await?;
 
 	Ok(invite_user::v3::Response {})
